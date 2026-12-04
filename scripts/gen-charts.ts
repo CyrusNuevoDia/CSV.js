@@ -579,7 +579,7 @@ function generateForRuntime(
   const csvPanels: PanelSpec[] = [
     {
       title: "iris.csv (small)",
-      subtitle: "3.8 KB · 150 rows · header: true, cast: false",
+      subtitle: "3.8 KB · 150 rows · objects (strings)",
       points: buildInMemPoints(
         mitata,
         inmem,
@@ -589,7 +589,7 @@ function generateForRuntime(
     },
     {
       title: "titanic.csv (small, quoted)",
-      subtitle: "59 KB · 891 rows · header: true, cast: false",
+      subtitle: "59 KB · 891 rows · objects (strings)",
       points: buildInMemPoints(
         mitata,
         inmem,
@@ -599,7 +599,7 @@ function generateForRuntime(
     },
     {
       title: "diamonds.csv (medium)",
-      subtitle: "2.7 MB · 53,940 rows · header: true, cast: false",
+      subtitle: "2.7 MB · 53,940 rows · objects (strings)",
       points: buildInMemPoints(
         mitata,
         inmem,
@@ -609,7 +609,7 @@ function generateForRuntime(
     },
     {
       title: "customers-100k.csv (large)",
-      subtitle: "16.9 MB · 100,000 rows · header: true, cast: false",
+      subtitle: "16.9 MB · 100,000 rows · objects (strings)",
       points: buildInMemPoints(
         mitata,
         inmem,
@@ -655,7 +655,7 @@ function generateEncodeForRuntime(
   const encodePanels: PanelSpec[] = [
     {
       title: "iris.csv (small)",
-      subtitle: "3.8 KB · 150 rows · encode objects (header: true)",
+      subtitle: "3.8 KB · 150 rows · encode objects",
       points: buildInMemPoints(
         mitata,
         encodeRam,
@@ -666,7 +666,7 @@ function generateEncodeForRuntime(
     },
     {
       title: "titanic.csv (small, quoted)",
-      subtitle: "59 KB · 891 rows · encode objects (header: true)",
+      subtitle: "59 KB · 891 rows · encode objects",
       points: buildInMemPoints(
         mitata,
         encodeRam,
@@ -677,7 +677,7 @@ function generateEncodeForRuntime(
     },
     {
       title: "diamonds.csv (medium)",
-      subtitle: "2.7 MB · 53,940 rows · encode objects (header: true)",
+      subtitle: "2.7 MB · 53,940 rows · encode objects",
       points: buildInMemPoints(
         mitata,
         encodeRam,
@@ -688,7 +688,7 @@ function generateEncodeForRuntime(
     },
     {
       title: "customers-100k.csv (large)",
-      subtitle: "16.9 MB · 100,000 rows · encode objects (header: true)",
+      subtitle: "16.9 MB · 100,000 rows · encode objects",
       points: buildInMemPoints(
         mitata,
         encodeRam,
@@ -767,7 +767,7 @@ function generateForChrome(chromeJsonPath: string): void {
 
   const svg = renderGridSvg(
     "Browser parsing: speed vs. UI frame stall (Chrome 158)",
-    "Apple M3 Max (arm64) · header: true, cast: false · Red points drop 60fps frames (> 16.7 ms max rAF)",
+    "Apple M3 Max (arm64) · objects (strings) · Red points drop 60fps frames (> 16.7 ms max rAF)",
     panels,
     2,
     "↗ Top-right = faster & 60fps smooth"
@@ -823,7 +823,7 @@ function generateEncodeForChrome(chromeEncodeJsonPath: string): void {
 
   const svg = renderGridSvg(
     "Browser encoding: speed vs. UI frame stall (Chrome 158)",
-    "Apple M3 Max (arm64) · encode objects to Blob (header: true) · Red points drop 60fps frames (> 16.7 ms max rAF)",
+    "Apple M3 Max (arm64) · encode objects to Blob · Red points drop 60fps frames (> 16.7 ms max rAF)",
     panels,
     2,
     "↗ Top-right = faster & 60fps smooth"
