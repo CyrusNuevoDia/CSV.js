@@ -96,9 +96,9 @@ export function createProjectedObjectRowBuilder(
   };
 }
 
-const MODE_UNSET = 0;
-const MODE_F64 = 1;
-const MODE_ARR = 2;
+export const MODE_UNSET = 0;
+export const MODE_F64 = 1;
+export const MODE_ARR = 2;
 
 const INITIAL_COL_CAP = 1024;
 
@@ -111,12 +111,20 @@ export class ColumnarCollector {
   private hasHeaders: boolean;
   private allowNumeric: boolean;
   private names: string[] | null = null;
-  private sourceIndices: Int32Array | null = null;
-  private colCount = 0;
-  private modes: Uint8Array = new Uint8Array(0);
-  private f64Cols: (Float64Array | null)[] = [];
-  private arrCols: (unknown[] | null)[] = [];
-  private rowCount = 0;
+  /** @internal */
+  sourceIndices: Int32Array | null = null;
+  /** @internal */
+  colCount = 0;
+  /** @internal */
+  modes: Uint8Array = new Uint8Array(0);
+  /** @internal */
+  f64Cols: (Float64Array | null)[] = [];
+  /** @internal */
+  arrCols: (unknown[] | null)[] = [];
+  /** @internal */
+  rowCount = 0;
+  /** @internal */
+  modeVersion = 0;
 
   constructor(hasHeaders: boolean, allowNumeric: boolean) {
     this.hasHeaders = hasHeaders;
@@ -157,6 +165,7 @@ export class ColumnarCollector {
       }
     }
     this.colCount = needed;
+    this.modeVersion++;
   }
 
   private promoteToArray(col: number, val: unknown, rowIdx: number): void {
@@ -167,6 +176,7 @@ export class ColumnarCollector {
     this.f64Cols[col] = null;
     this.arrCols[col] = arr;
     this.modes[col] = MODE_ARR;
+    this.modeVersion++;
   }
 
   private growF64(col: number, val: number, rowIdx: number): void {
@@ -200,7 +210,7 @@ export class ColumnarCollector {
               : undefined;
         const mode = modes[c]!;
         if (mode === MODE_ARR) {
-          arrCols[c]!.push(val);
+          arrCols[c]![rowIdx] = val;
         } else if (mode === MODE_F64) {
           if (typeof val === "number") {
             const buf = f64Cols[c]!;
@@ -224,6 +234,7 @@ export class ColumnarCollector {
             arrCols[c] = arr;
             modes[c] = MODE_ARR;
           }
+          this.modeVersion++;
         }
       }
     } else {
@@ -238,15 +249,17 @@ export class ColumnarCollector {
               : undefined;
         const mode = modes[c]!;
         if (mode === MODE_ARR) {
-          arrCols[c]!.push(val);
+          arrCols[c]![0] = val;
         } else if (typeof val === "number") {
           const buf = new Float64Array(INITIAL_COL_CAP);
           buf[0] = val;
           f64Cols[c] = buf;
           modes[c] = MODE_F64;
+          this.modeVersion++;
         } else {
           arrCols[c] = [val];
           modes[c] = MODE_ARR;
+          this.modeVersion++;
         }
       }
     }

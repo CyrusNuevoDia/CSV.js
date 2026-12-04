@@ -53,24 +53,50 @@ export function skipRowsString(
     return { offset: i, remaining, inQuote, pendingCR: false };
   }
 
+  // Fast indexOf-based quote-aware skipping for standard LF / CRLF / CR
+  let nextQ = text.indexOf('"', i);
+  let nextLF = text.indexOf("\n", i);
+  let nextCR = text.indexOf("\r", i);
+
   while (i < len && remaining > 0) {
-    const ch = text.charCodeAt(i);
-    if (ch === 34) {
-      inQuote = !inQuote;
-      i++;
-    } else if (!inQuote && ch === 10) {
-      i++;
+    if (inQuote) {
+      if (nextQ < i) nextQ = text.indexOf('"', i);
+      if (nextQ === -1) {
+        return { offset: len, remaining, inQuote: true, pendingCR: false };
+      }
+      inQuote = false;
+      i = nextQ + 1;
+      continue;
+    }
+
+    if (nextQ !== -1 && nextQ < i) nextQ = text.indexOf('"', i);
+    if (nextLF !== -1 && nextLF < i) nextLF = text.indexOf("\n", i);
+    if (nextCR !== -1 && nextCR < i) nextCR = text.indexOf("\r", i);
+
+    let nextEvent = len;
+    if (nextQ !== -1 && nextQ < nextEvent) nextEvent = nextQ;
+    if (nextLF !== -1 && nextLF < nextEvent) nextEvent = nextLF;
+    if (nextCR !== -1 && nextCR < nextEvent) nextEvent = nextCR;
+
+    if (nextEvent === len) {
+      return { offset: len, remaining, inQuote: false, pendingCR: false };
+    }
+
+    if (nextEvent === nextQ) {
+      inQuote = true;
+      i = nextQ + 1;
+    } else if (nextEvent === nextLF) {
+      i = nextLF + 1;
       remaining--;
-    } else if (!inQuote && ch === 13) {
-      i++;
+    } else {
+      // nextEvent === nextCR
+      i = nextCR + 1;
       if (i < len) {
         if (text.charCodeAt(i) === 10) i++;
       } else {
         pendingCR = true;
       }
       remaining--;
-    } else {
-      i++;
     }
   }
 
@@ -136,24 +162,50 @@ export function skipRowsBytes(
     return { offset: i, remaining, inQuote, pendingCR: false };
   }
 
+  // Fast native memchr/indexOf quote-aware skipping for standard LF / CRLF / CR
+  let nextQ = bytes.indexOf(34, i);
+  let nextLF = bytes.indexOf(10, i);
+  let nextCR = bytes.indexOf(13, i);
+
   while (i < len && remaining > 0) {
-    const b = bytes[i]!;
-    if (b === 34) {
-      inQuote = !inQuote;
-      i++;
-    } else if (!inQuote && b === 10) {
-      i++;
+    if (inQuote) {
+      if (nextQ < i) nextQ = bytes.indexOf(34, i);
+      if (nextQ === -1) {
+        return { offset: len, remaining, inQuote: true, pendingCR: false };
+      }
+      inQuote = false;
+      i = nextQ + 1;
+      continue;
+    }
+
+    if (nextQ !== -1 && nextQ < i) nextQ = bytes.indexOf(34, i);
+    if (nextLF !== -1 && nextLF < i) nextLF = bytes.indexOf(10, i);
+    if (nextCR !== -1 && nextCR < i) nextCR = bytes.indexOf(13, i);
+
+    let nextEvent = len;
+    if (nextQ !== -1 && nextQ < nextEvent) nextEvent = nextQ;
+    if (nextLF !== -1 && nextLF < nextEvent) nextEvent = nextLF;
+    if (nextCR !== -1 && nextCR < nextEvent) nextEvent = nextCR;
+
+    if (nextEvent === len) {
+      return { offset: len, remaining, inQuote: false, pendingCR: false };
+    }
+
+    if (nextEvent === nextQ) {
+      inQuote = true;
+      i = nextQ + 1;
+    } else if (nextEvent === nextLF) {
+      i = nextLF + 1;
       remaining--;
-    } else if (!inQuote && b === 13) {
-      i++;
+    } else {
+      // nextEvent === nextCR
+      i = nextCR + 1;
       if (i < len) {
         if (bytes[i] === 10) i++;
       } else {
         pendingCR = true;
       }
       remaining--;
-    } else {
-      i++;
     }
   }
 

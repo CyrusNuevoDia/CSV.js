@@ -18,8 +18,14 @@ import {
 } from "./cast";
 import {
   createObjectRowBuilder,
+  createWASMColumnarChunkReader,
+  createWASMProjectedRowChunkReader,
+  createWASMQuotedCastChunkReader,
+  createWASMQuotedRawChunkReader,
   createWASMUnquotedCastRowReader,
   createWASMUnquotedRawChunkReader,
+  type CompiledWASMColumnarReader,
+  type CompiledWASMRowChunkReader,
   type ObjectRowBuilder,
   type WASMUnquotedCastRowReader,
   type WASMUnquotedRawChunkReader,
@@ -198,6 +204,13 @@ interface WASMParseState {
   needHeader: boolean;
   rowBuilder: ObjectRowBuilder | null;
   wasmRawReader: WASMUnquotedRawChunkReader | null;
+  wasmQuotedRawReader: WASMUnquotedRawChunkReader | null;
+  wasmQuotedRawCompiled: boolean;
+  wasmQuotedCastReader: CompiledWASMRowChunkReader | null;
+  wasmQuotedCastCompiled: boolean;
+  wasmProjRowReader: CompiledWASMRowChunkReader | null;
+  wasmProjRowReaderQuoted: CompiledWASMRowChunkReader | null;
+  wasmProjRowCompiled: boolean;
   wasmCastReader: WASMUnquotedCastRowReader | null;
   wasmCastReaderCompiled: boolean;
   wasmCastNeedsStr: boolean;
@@ -221,6 +234,9 @@ interface WASMParseState {
   projection: ColumnProjection | null;
   keepMask: Uint8Array | null;
   columnar: ColumnarCollector | null;
+  wasmColReader: CompiledWASMColumnarReader | null;
+  wasmColReaderQuoted: CompiledWASMColumnarReader | null;
+  wasmColReaderVersion: number;
 }
 
 function parseChunkUnquotedRawASCII(
@@ -560,7 +576,12 @@ function parseChunkQuotedRawASCII(
   chunkEnd: number,
   eventCount: number
 ): void {
-  const { bytes, totalLen, tapeU32, out, callback, rowBuilder, wasmRawReader, headerLen } = st;
+  const { bytes, totalLen, tapeU32, out, callback, rowBuilder, headerLen } = st;
+  if (!st.wasmQuotedRawCompiled && st.headers !== null) {
+    st.wasmQuotedRawCompiled = true;
+    st.wasmQuotedRawReader = createWASMQuotedRawChunkReader(st.headers);
+  }
+  const quotedRawReader = st.wasmQuotedRawReader ?? st.wasmRawReader;
   const chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
 
   let expectedCols = st.expectedCols;
@@ -584,7 +605,7 @@ function parseChunkQuotedRawASCII(
       continue;
     }
     if (
-      wasmRawReader !== null &&
+      quotedRawReader !== null &&
       state === STATE_CELL_START &&
       col === 0 &&
       cellStart >= chunkStart &&
@@ -595,7 +616,7 @@ function parseChunkQuotedRawASCII(
       cur[1] = cellStart - chunkStart;
       cur[2] = rowIndex;
       cur[3] = -1;
-      wasmRawReader(chunkStr, bytes, chunkStart, totalLen, tapeU32, eventCount, cur, out, callback);
+      quotedRawReader(chunkStr, bytes, chunkStart, totalLen, tapeU32, eventCount, cur, out, callback);
       if (cur[0]! > k) {
         k = cur[0]! - 1;
         cellStart = chunkStart + cur[1]!;
@@ -781,6 +802,51 @@ function parseChunkQuotedCastASCII(
     if (absPos === skipPos) {
       skipPos = -1;
       continue;
+    }
+    if (
+      state === STATE_CELL_START &&
+      col === 0 &&
+      cellStart >= chunkStart &&
+      sampleCount >= SAMPLE_ROWS &&
+      rowBuilder !== null &&
+      k + headerLen <= eventCount
+    ) {
+      if (!st.wasmQuotedCastCompiled && st.headers !== null && colKinds !== null) {
+        st.wasmQuotedCastCompiled = true;
+        st.wasmQuotedCastReader = createWASMQuotedCastChunkReader(st.headers, colKinds);
+      }
+      const qCast = st.wasmQuotedCastReader;
+      if (qCast !== null) {
+        if (qCast.needsStr && chunkStr === null) {
+          chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+        }
+        const cur = st.batchCursor;
+        cur[0] = k;
+        cur[1] = cellStart - chunkStart;
+        cur[2] = rowIndex;
+        cur[3] = -1;
+        qCast.fn(
+          chunkStr,
+          bytes,
+          chunkStart,
+          totalLen,
+          tapeU32,
+          eventCount,
+          cur,
+          out,
+          callback,
+          parseNumFastBytes,
+          parseBooleanFromBytes,
+          CAST_LEAD
+        );
+        if (cur[0]! > k) {
+          k = cur[0]! - 1;
+          cellStart = chunkStart + cur[1]!;
+          rowIndex = cur[2]!;
+          if (cur[3]! !== -1) skipPos = cur[3]!;
+          continue;
+        }
+      }
     }
     const kind = ev & 3;
 
@@ -1247,6 +1313,7 @@ function parseChunkAnalytics(
   chunkEnd: number,
   eventCount: number,
   chunkNonAscii: boolean,
+  chunkHasQuotes: boolean,
   castBool: boolean,
   compiledCasts: CompiledParseCastFn[] | null
 ): void {
@@ -1279,6 +1346,133 @@ function parseChunkAnalytics(
       skipPos = -1;
       continue;
     }
+
+    if (
+      columnar !== null &&
+      !needHeader &&
+      !chunkNonAscii &&
+      compiledCasts === null &&
+      state === STATE_CELL_START &&
+      col === 0 &&
+      cellStart >= chunkStart
+    ) {
+      const inputCols = headerLen > 0 ? headerLen : columnar.colCount;
+      if (inputCols > 0 && k + inputCols <= eventCount && (!castBool || columnar.rowCount > 0)) {
+        if (st.wasmColReaderVersion !== columnar.modeVersion) {
+          st.wasmColReader = createWASMColumnarChunkReader(
+            inputCols,
+            columnar.sourceIndices,
+            columnar.modes,
+            columnar.colCount,
+            castBool,
+            false
+          );
+          st.wasmColReaderQuoted = createWASMColumnarChunkReader(
+            inputCols,
+            columnar.sourceIndices,
+            columnar.modes,
+            columnar.colCount,
+            castBool,
+            true
+          );
+          st.wasmColReaderVersion = columnar.modeVersion;
+        }
+        const colReader = chunkHasQuotes ? st.wasmColReaderQuoted : st.wasmColReader;
+        if (colReader !== null) {
+          if (colReader.needsStr && chunkStr === null) {
+            chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+          }
+          const cur = st.batchCursor;
+          cur[0] = k;
+          cur[1] = cellStart - chunkStart;
+          cur[2] = columnar.rowCount;
+          cur[3] = -1;
+          colReader.fn(
+            chunkStr,
+            bytes,
+            chunkStart,
+            totalLen,
+            tapeU32,
+            eventCount,
+            cur,
+            columnar.arrCols,
+            columnar.f64Cols,
+            parseNumFastBytes,
+            parseBooleanFromBytes,
+            CAST_LEAD
+          );
+          if (cur[0]! > k) {
+            k = cur[0]! - 1;
+            cellStart = chunkStart + cur[1]!;
+            columnar.rowCount = cur[2]!;
+            if (cur[3]! !== -1) skipPos = cur[3]!;
+            continue;
+          }
+        }
+      }
+    } else if (
+      columnar === null &&
+      st.projection !== null &&
+      !needHeader &&
+      !chunkNonAscii &&
+      compiledCasts === null &&
+      state === STATE_CELL_START &&
+      col === 0 &&
+      cellStart >= chunkStart &&
+      headerLen > 0 &&
+      k + headerLen <= eventCount
+    ) {
+      if (!st.wasmProjRowCompiled) {
+        st.wasmProjRowCompiled = true;
+        st.wasmProjRowReader = createWASMProjectedRowChunkReader(
+          headerLen,
+          st.projection.names,
+          st.projection.sourceIndices,
+          castBool,
+          false
+        );
+        st.wasmProjRowReaderQuoted = createWASMProjectedRowChunkReader(
+          headerLen,
+          st.projection.names,
+          st.projection.sourceIndices,
+          castBool,
+          true
+        );
+      }
+      const projReader = chunkHasQuotes ? st.wasmProjRowReaderQuoted : st.wasmProjRowReader;
+      if (projReader !== null) {
+        if (projReader.needsStr && chunkStr === null) {
+          chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+        }
+        const cur = st.batchCursor;
+        cur[0] = k;
+        cur[1] = cellStart - chunkStart;
+        cur[2] = rowIndex;
+        cur[3] = -1;
+        projReader.fn(
+          chunkStr,
+          bytes,
+          chunkStart,
+          totalLen,
+          tapeU32,
+          eventCount,
+          cur,
+          out,
+          callback,
+          parseNumFastBytes,
+          parseBooleanFromBytes,
+          CAST_LEAD
+        );
+        if (cur[0]! > k) {
+          k = cur[0]! - 1;
+          cellStart = chunkStart + cur[1]!;
+          rowIndex = cur[2]!;
+          if (cur[3]! !== -1) skipPos = cur[3]!;
+          continue;
+        }
+      }
+    }
+
     const kind = ev & 3;
 
     if (state === STATE_IN_QUOTE) {
@@ -1556,6 +1750,13 @@ function createWASMParseState(
     needHeader,
     rowBuilder,
     wasmRawReader,
+    wasmQuotedRawReader: null,
+    wasmQuotedRawCompiled: false,
+    wasmQuotedCastReader: null,
+    wasmQuotedCastCompiled: false,
+    wasmProjRowReader: null,
+    wasmProjRowReaderQuoted: null,
+    wasmProjRowCompiled: false,
     wasmCastReader: null,
     wasmCastReaderCompiled: false,
     wasmCastNeedsStr: false,
@@ -1579,6 +1780,9 @@ function createWASMParseState(
     projection,
     keepMask,
     columnar,
+    wasmColReader: null,
+    wasmColReaderQuoted: null,
+    wasmColReaderVersion: -1,
   };
 }
 
@@ -1602,7 +1806,7 @@ function processWASMRange(
     const chunkHasQuotes = headerI32[1]! !== 0;
 
     if (st.requestedColumns !== null || st.columnar !== null) {
-      parseChunkAnalytics(st, chunkStart, chunkEnd, eventCount, chunkNonAscii, castBool, compiledCasts);
+      parseChunkAnalytics(st, chunkStart, chunkEnd, eventCount, chunkNonAscii, chunkHasQuotes, castBool, compiledCasts);
       continue;
     }
 
