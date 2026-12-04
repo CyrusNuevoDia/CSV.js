@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const ROOT = path.resolve(import.meta.dir, "..");
+const ROOT = path.resolve(import.meta.dir, "..", "..");
 const TMP_DIR = "/tmp/csvjs-client-bench";
 const DATASETS_DIR = path.join(ROOT, "scripts", "datasets");
 const CHROME_CANDIDATES = [
@@ -112,7 +112,7 @@ async function buildBenchBundle(): Promise<void> {
   fs.mkdirSync(TMP_DIR, { recursive: true });
 
   const clientBuild = await Bun.build({
-    entrypoints: [path.join(ROOT, "src", "client.ts")],
+    entrypoints: [path.join(ROOT, "src", "client", "index.ts")],
     outdir: TMP_DIR,
     naming: "client.mjs",
     format: "esm",
@@ -120,11 +120,11 @@ async function buildBenchBundle(): Promise<void> {
     minify: true,
   });
   if (!clientBuild.success) {
-    throw new Error(`client.ts build failed: ${clientBuild.logs.join("\n")}`);
+    throw new Error(`client/index.ts build failed: ${clientBuild.logs.join("\n")}`);
   }
 
   const workerBuild = await Bun.build({
-    entrypoints: [path.join(ROOT, "src", "client-worker.ts")],
+    entrypoints: [path.join(ROOT, "src", "client", "worker.ts")],
     outdir: TMP_DIR,
     naming: "client-worker.mjs",
     format: "esm",
@@ -132,7 +132,7 @@ async function buildBenchBundle(): Promise<void> {
     minify: true,
   });
   if (!workerBuild.success) {
-    throw new Error(`client-worker.ts build failed: ${workerBuild.logs.join("\n")}`);
+    throw new Error(`client/worker.ts build failed: ${workerBuild.logs.join("\n")}`);
   }
 
   fs.copyFileSync(
@@ -174,7 +174,7 @@ export { stringify as csvSyncStringify } from "csv-stringify/browser/esm/sync";
 </head>
 <body>
   <script type="module">
-    import { parse, stream, encode, terminateWorker } from "/client.mjs";
+    import { parse, stream, terminateWorker } from "/client.mjs";
     import { d3CsvParse, d3TsvParse, d3CsvParseRows, d3TsvParseRows, d3CsvFormat, d3TsvFormat, d3AutoType, stdCsvParse, stdCsvStringify, csvSyncParse, csvSyncStringify } from "/competitors.mjs";
 
     const DATASETS = [
@@ -279,13 +279,13 @@ export { stringify as csvSyncStringify } from "csv-stringify/browser/esm/sync";
         const delim = isTsv ? "\\t" : ",";
         const makeFile = () => new File([buf], name, { type: isTsv ? "text/tab-separated-values" : "text/csv" });
         const warmRuns = sizeBytes > 5 * 1024 * 1024 ? 3 : 5;
-        const supaOpts = { header, cast, cellDelimiter: delim };
+        const supaOpts = { header, cast, delimiter: delim };
 
         // 1. supacsv/client (auto: inline < 3 MB, warm Web Worker pool >= 3 MB)
         if (libOn("supacsv")) {
           const usesWorker = sizeBytes >= 3 * 1024 * 1024;
           if (!usesWorker) {
-            const warmups = sizeBytes < 500 * 1024 ? 5 : 2;
+            const warmups = sizeBytes < 100 * 1024 ? 30 : sizeBytes < 500 * 1024 ? 5 : 2;
             for (let w = 0; w < warmups; w++) {
               await parse(makeFile(), { ...supaOpts, worker: "auto" }); // JIT + WASM tier-up
             }
@@ -296,10 +296,10 @@ export { stringify as csvSyncStringify } from "csv-stringify/browser/esm/sync";
             results.push({ dataset: name, sizeBytes, mode: "supacsv/client", worker: false, ...res });
           } else {
             // Warm worker pool once
-            await stream(makeFile(), { ...supaOpts, worker: "auto" }, () => {});
+            await stream.parse(makeFile(), { ...supaOpts, worker: "auto" }, () => {});
             const res = await runMedian(warmRuns, async () => {
               let count = 0;
-              await stream(makeFile(), { ...supaOpts, worker: "auto" }, () => {
+              await stream.parse(makeFile(), { ...supaOpts, worker: "auto" }, () => {
                 count++;
               });
               return count;
@@ -315,7 +315,7 @@ export { stringify as csvSyncStringify } from "csv-stringify/browser/esm/sync";
             ? isTsv ? d3TsvParse : d3CsvParse
             : isTsv ? d3TsvParseRows : d3CsvParseRows;
           const conv = cast ? d3AutoType : undefined;
-          const warmups = sizeBytes < 500 * 1024 ? 5 : 2;
+          const warmups = sizeBytes < 100 * 1024 ? 30 : sizeBytes < 500 * 1024 ? 5 : 2;
           for (let w = 0; w < warmups; w++) d3Parse(await makeFile().text(), conv);
           const d3Main = await runMedian(warmRuns, async () => {
             const rows = d3Parse(await makeFile().text(), conv);
@@ -374,19 +374,23 @@ export { stringify as csvSyncStringify } from "csv-stringify/browser/esm/sync";
         const delim = isTsv ? "\\t" : ",";
         const mime = isTsv ? "text/tab-separated-values;charset=utf-8" : "text/csv;charset=utf-8";
         const file = new File([buf], name, { type: mime });
-        const rows = await parse(file, { header: true, cast: true, cellDelimiter: delim, worker: false });
+        const rows = await parse(file, { header: true, cast: true, delimiter: delim, worker: false });
         const cols = Object.keys(rows[0]);
         const warmRuns = sizeBytes > 5 * 1024 * 1024 ? 3 : 5;
-        const warmups = sizeBytes < 500 * 1024 ? 5 : 2;
+        const warmups = sizeBytes < 100 * 1024 ? 30 : sizeBytes < 500 * 1024 ? 5 : 2;
 
-        // 1. supacsv/client encode() -> Promise<Blob> (auto: inline < 4k rows / 512 KB, 4-worker pool >= threshold)
+        // 1. supacsv/client stream.bytes() -> Blob (zero-copy worker Uint8Array chunks)
         if (libOn("supacsv")) {
           const usesWorker = rows.length >= 4000 || sizeBytes >= 512 * 1024;
           for (let w = 0; w < warmups; w++) {
-            await encode(rows, { header: true, cellDelimiter: delim, lineDelimiter: "\\n", worker: "auto" });
+            const parts = [];
+            for await (const c of stream.bytes(rows, { header: true, delimiter: delim, newline: "\\n", worker: "auto" })) parts.push(c);
+            new Blob(parts, { type: mime });
           }
           const res = await runMedian(warmRuns, async () => {
-            const blob = await encode(rows, { header: true, cellDelimiter: delim, lineDelimiter: "\\n", worker: "auto" });
+            const parts = [];
+            for await (const c of stream.bytes(rows, { header: true, delimiter: delim, newline: "\\n", worker: "auto" })) parts.push(c);
+            const blob = new Blob(parts, { type: mime });
             return blob.size;
           });
           results.push({ dataset: name, sizeBytes, mode: "supacsv/client", worker: usesWorker, ...res, rows: rows.length });
@@ -458,6 +462,10 @@ function startStaticServer() {
     hostname: "127.0.0.1",
     fetch(req) {
       const url = new URL(req.url);
+      const secHeaders = {
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-embedder-policy": "require-corp",
+      };
       if (url.pathname.startsWith("/datasets/")) {
         const fileName = path.basename(url.pathname);
         const filePath = path.join(DATASETS_DIR, fileName);
@@ -465,7 +473,7 @@ function startStaticServer() {
           return new Response("Not found", { status: 404 });
         }
         return new Response(Bun.file(filePath), {
-          headers: { "content-type": "text/csv; charset=utf-8" },
+          headers: { "content-type": "text/csv; charset=utf-8", ...secHeaders },
         });
       }
 
@@ -484,7 +492,7 @@ function startStaticServer() {
             : "application/octet-stream";
 
       return new Response(Bun.file(filePath), {
-        headers: { "content-type": contentType },
+        headers: { "content-type": contentType, ...secHeaders },
       });
     },
   });

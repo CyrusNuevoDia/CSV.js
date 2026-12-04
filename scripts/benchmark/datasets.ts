@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import CSV from "../src/index";
+import * as CSV from "../../src/index";
 
 interface DatasetSpec {
   name: string;
@@ -51,7 +51,7 @@ const DATASETS: DatasetSpec[] = [
   },
 ];
 
-const outDir = path.join(import.meta.dir, "datasets");
+const outDir = path.join(import.meta.dir, "..", "datasets");
 fs.mkdirSync(outDir, { recursive: true });
 
 function encodeMinimalTSVCell(cell: string): string {
@@ -76,7 +76,7 @@ function writeTSVCounterpart(csvPath: string): void {
   }
 
   const csvText = fs.readFileSync(csvPath, "utf8");
-  const rows = CSV.parse(csvText, { cellDelimiter: ",", cast: false }) as string[][];
+  const rows = CSV.parse(csvText, { delimiter: ",", header: false, cast: false }) as string[][];
   const lines = new Array<string>(rows.length);
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r]!;

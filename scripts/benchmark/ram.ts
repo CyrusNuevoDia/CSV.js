@@ -2,10 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import type CSVType from "../src/index";
+import type * as CSVType from "../../src/index";
 
 const benchDir = path.dirname(fileURLToPath(import.meta.url));
-const datasetsDir = path.join(benchDir, "datasets");
+const datasetsDir = path.join(benchDir, "..", "datasets");
 
 const file = process.argv[2];
 const rawLib = process.argv[3];
@@ -68,9 +68,8 @@ function forceGC(): void {
 }
 
 async function loadCSV(): Promise<typeof CSVType> {
-  const distEntry = new URL("../dist/index.mjs", import.meta.url).href;
-  const mod = (await import(distEntry)) as { default: typeof CSVType };
-  return mod.default;
+  const distEntry = new URL("../../dist/index.mjs", import.meta.url).href;
+  return (await import(distEntry)) as typeof CSVType;
 }
 
 // Warm up ONLY the active library on a tiny 2-row sample BEFORE GC & baseMem
@@ -83,12 +82,12 @@ if (isStream) {
 
   if (lib === "supacsv") {
     const CSV = await loadCSV();
-    await CSV.stream([tinyWasmBytes], { cellDelimiter: delim, lineDelimiter: "\n", header: useHeader, cast: isCast }, () => {});
+    await CSV.stream.parse([tinyWasmBytes], { delimiter: delim, newline: "\n", header: useHeader, cast: isCast }, () => {});
     runStreamPass = async () => {
       let count = 0;
-      await CSV.stream(
+      await CSV.stream.parse(
         fs.createReadStream(fullPath, { highWaterMark: 256 * 1024 }),
-        { cellDelimiter: delim, lineDelimiter: nl, header: useHeader, cast: isCast },
+        { delimiter: delim, newline: nl, header: useHeader, cast: isCast },
         () => {
           count++;
         }
@@ -317,7 +316,7 @@ if (isStream) {
 } else if (isEncode) {
   const CSV = await loadCSV();
   const text = fs.readFileSync(fullPath, "utf8");
-  const rows = CSV.parse(text, { cellDelimiter: delim, lineDelimiter: nl, header: true, cast: true }) as Record<
+  const rows = CSV.parse(text, { delimiter: delim, newline: nl, header: true, cast: true }) as Record<
     string,
     unknown
   >[];
@@ -327,8 +326,8 @@ if (isStream) {
   let encodeFn: () => Promise<string> | string;
 
   if (lib === "supacsv") {
-    CSV.encode(tinyRows, { header: true, cellDelimiter: delim, lineDelimiter: "\n" });
-    encodeFn = () => CSV.encode(rows, { header: true, cellDelimiter: delim, lineDelimiter: "\n" });
+    CSV.stringify(tinyRows, { header: true, delimiter: delim, newline: "\n" });
+    encodeFn = () => CSV.stringify(rows, { header: true, delimiter: delim, newline: "\n" });
   } else if (lib === "papa") {
     const { default: Papa } = await import("papaparse");
     Papa.unparse(tinyRows, { header: true, delimiter: delim, newline: "\n" });
@@ -383,8 +382,8 @@ if (isStream) {
 
   if (lib === "supacsv") {
     const CSV = await loadCSV();
-    CSV.parse(tinyWasmBytes, { cellDelimiter: delim, lineDelimiter: "\n", header: useHeader, cast: isCast });
-    parseFn = () => CSV.parse(bytes, { cellDelimiter: delim, lineDelimiter: nl, header: useHeader, cast: isCast });
+    CSV.parse(tinyWasmBytes, { delimiter: delim, newline: "\n", header: useHeader, cast: isCast });
+    parseFn = () => CSV.parse(bytes, { delimiter: delim, newline: nl, header: useHeader, cast: isCast });
   } else if (lib === "papa") {
     const { default: Papa } = await import("papaparse");
     Papa.parse(tinyStr, { delimiter: delim, newline: "\n", header: useHeader, dynamicTyping: isCast });

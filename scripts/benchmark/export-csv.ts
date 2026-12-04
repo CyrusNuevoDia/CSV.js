@@ -7,16 +7,16 @@ import * as d3 from "d3-dsv";
 import { do_not_optimize, measure } from "mitata";
 import pl from "nodejs-polars";
 import Papa from "papaparse";
-import type CSVType from "../src/index";
+import type * as CSVType from "../../src/index";
 
 const benchDir = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(benchDir, "..");
-const DATASETS_DIR = path.join(benchDir, "datasets");
+const ROOT = path.resolve(benchDir, "..", "..");
+const DATASETS_DIR = path.join(benchDir, "..", "datasets");
 const BENCH_DIR = path.join(ROOT, "benchmarks");
 fs.mkdirSync(BENCH_DIR, { recursive: true });
 
-const distEntry = new URL("../dist/index.mjs", import.meta.url).href;
-const { default: CSV } = (await import(distEntry)) as { default: typeof CSVType };
+const distEntry = new URL("../../dist/index.mjs", import.meta.url).href;
+const CSV = (await import(distEntry)) as typeof CSVType;
 
 const rt = process.argv[2] as "bun" | "node" | "chrome";
 const dataDirIdx = process.argv.indexOf("--data-dir");
@@ -144,7 +144,7 @@ if (rt === "bun" || rt === "node") {
 
     for (const cast of [false, true]) {
       const fns: Array<[string, () => unknown]> = [
-        ["supacsv", () => do_not_optimize(CSV.parse(bytes, { cellDelimiter: delim, lineDelimiter: nl, header: false, cast }))],
+        ["supacsv", () => do_not_optimize(CSV.parse(bytes, { delimiter: delim, newline: nl, header: false, cast }))],
         ["PapaParse", () => do_not_optimize(Papa.parse(text, { delimiter: delim, newline: nl, header: false, dynamicTyping: cast }))],
         ["csv", () => do_not_optimize(csvSyncParse(text, { columns: false, delimiter: delim, cast }))],
         [
@@ -205,7 +205,7 @@ if (rt === "bun" || rt === "node") {
     });
   }
 
-  const csvOut = CSV.encode(outRows, { header: true, lineDelimiter: "\n" });
+  const csvOut = CSV.stringify(outRows, { header: true, newline: "\n" });
   const outPath = path.join(BENCH_DIR, `${rt}.csv`);
   fs.writeFileSync(outPath, csvOut + "\n", "utf8");
   console.log(`Wrote ${outRows.length} rows to ${outPath}`);
@@ -239,7 +239,7 @@ if (rt === "bun" || rt === "node") {
       rows: r.rows,
     };
   });
-  const csvOut = CSV.encode(outRows, { header: true, lineDelimiter: "\n" });
+  const csvOut = CSV.stringify(outRows, { header: true, newline: "\n" });
   const outPath = path.join(BENCH_DIR, "chrome.csv");
   fs.writeFileSync(outPath, csvOut + "\n", "utf8");
   console.log(`Wrote ${outRows.length} rows to ${outPath}`);

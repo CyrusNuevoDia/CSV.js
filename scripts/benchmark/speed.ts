@@ -11,13 +11,13 @@ import { do_not_optimize, measure } from "mitata";
 import neatCsv from "neat-csv";
 import pl from "nodejs-polars";
 import Papa from "papaparse";
-import type CSVType from "../src/index";
+import type * as CSVType from "../../src/index";
 
-const distEntry = new URL("../dist/index.mjs", import.meta.url).href;
-const { default: CSV } = (await import(distEntry)) as { default: typeof CSVType };
+const distEntry = new URL("../../dist/index.mjs", import.meta.url).href;
+const CSV = (await import(distEntry)) as typeof CSVType;
 
 const benchDir = path.dirname(fileURLToPath(import.meta.url));
-const datasetsDir = path.join(benchDir, "datasets");
+const datasetsDir = path.join(benchDir, "..", "datasets");
 
 // Parse CLI args: [filter] [--lib a,b,c|*] [--json <path>] [--quiet]
 let filterArg: string | undefined;
@@ -159,7 +159,7 @@ function addParseGroup(
 
   // Auto-routing supacsv: < 8 KB decodes to string engine, >= 8 KB uses WASM SIMD128
   addTask(gName, "supacsv", size, () =>
-    do_not_optimize(CSV.parse(bytes, { cellDelimiter: delim, lineDelimiter: nl, header: opts.header, cast: opts.cast }))
+    do_not_optimize(CSV.parse(bytes, { delimiter: delim, newline: nl, header: opts.header, cast: opts.cast }))
   );
 
   addTask(gName, "PapaParse", size, () =>
@@ -252,13 +252,13 @@ function addEncodeGroup(label: string, text: string, bytes: Uint8Array, delim: "
   if (!shouldRunGroup(gName)) return;
 
   const nl = detectLine(text);
-  const rows = CSV.parse(text, { cellDelimiter: delim, lineDelimiter: nl, header: true, cast: true }) as Record<string, unknown>[];
+  const rows = CSV.parse(text, { delimiter: delim, newline: nl, header: true, cast: true }) as Record<string, unknown>[];
   const cols = Object.keys(rows[0]!);
   const size = bytes.byteLength;
   const isTsv = delim === "\t";
 
   addTask(gName, "supacsv", size, () =>
-    do_not_optimize(CSV.encode(rows, { header: true, cellDelimiter: delim, lineDelimiter: "\n" }))
+    do_not_optimize(CSV.stringify(rows, { header: true, delimiter: delim, newline: "\n" }))
   );
 
   addTask(gName, "PapaParse", size, () =>

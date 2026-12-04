@@ -14,7 +14,7 @@ check:
 benchmark runtime="all" *args="":
   #!/usr/bin/env bash
   set -euo pipefail
-  bun run scripts/fetch-datasets.ts
+  bun run scripts/benchmark/datasets.ts
   bun run build >/dev/null
 
   # Parse optional args: [filter] [--lib a,b,c|*]
@@ -62,9 +62,9 @@ benchmark runtime="all" *args="":
     local include_10m="$2"
     local runner=""
     if [[ "$rt" == "bun" ]]; then
-      runner="bun run scripts/ram-probe.ts"
+      runner="bun run scripts/benchmark/ram.ts"
     else
-      runner="node --expose-gc scripts/ram-probe.ts"
+      runner="node --expose-gc scripts/benchmark/ram.ts"
     fi
 
     local inmem_files=(iris.csv titanic.csv diamonds.csv diamonds.tsv customers-100000.csv customers-100000.tsv)
@@ -121,7 +121,7 @@ benchmark runtime="all" *args="":
     local include_10m="$1"
     local bench_args=(--lib "$LIB_FILTER")
     [[ -n "$FLT" ]] && bench_args+=("$FLT")
-    bun run scripts/run-bench.ts "${bench_args[@]}"
+    bun run scripts/benchmark/speed.ts "${bench_args[@]}"
     run_ram_probes bun "$include_10m"
   }
 
@@ -129,13 +129,13 @@ benchmark runtime="all" *args="":
     local include_10m="$1"
     local bench_args=(--lib "$LIB_FILTER")
     [[ -n "$FLT" ]] && bench_args+=("$FLT")
-    node scripts/run-bench.ts "${bench_args[@]}"
+    node scripts/benchmark/speed.ts "${bench_args[@]}"
     run_ram_probes node "$include_10m"
   }
 
   run_chrome() {
-    bun run scripts/bench-browser.ts --lib "$LIB_FILTER"
-    bun run scripts/bench-browser.ts --encode --lib "$LIB_FILTER"
+    bun run scripts/benchmark/browser.ts --lib "$LIB_FILTER"
+    bun run scripts/benchmark/browser.ts --encode --lib "$LIB_FILTER"
   }
 
   case "{{runtime}}" in
