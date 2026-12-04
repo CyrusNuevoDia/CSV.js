@@ -52,6 +52,8 @@ export interface CSVOptions {
   delimiter?: string;
   columns?: readonly string[];
   layout?: "rows" | "columns";
+  skip?: number;
+  limit?: number;
 }
 
 export interface CSVDeserializeMap {
@@ -77,6 +79,8 @@ export interface ResolvedParseOptions {
   cellDelimiter: string;
   columns?: readonly string[];
   layout?: "rows" | "columns";
+  skip?: number;
+  limit?: number;
 }
 
 export interface ResolvedEncodeOptions {

@@ -237,4 +237,117 @@ describe("CSV v3.6.4 API contract", () => {
       })
     ).toBe(worldbank.csv);
   });
+
+  test("encode() with explicit header array respects key list and order across heterogeneous objects (#40)", () => {
+    expect(
+      new CSV([{ a: 1, b: 2 }, { a: 1, b: 2, c: 3 }], {
+        header: ["a", "b", "c"],
+      }).encode()
+    ).toBe('"a","b","c"\r\n1,2,\r\n1,2,3');
+
+    expect(
+      new CSV([{ b: 2, a: 1 }, { c: 3, a: 4, b: 5 }], {
+        header: ["a", "b", "c"],
+        lineDelimiter: "\n",
+      }).encode()
+    ).toBe('"a","b","c"\n1,2,\n4,5,3');
+  });
+
+  test("parse() preserves integers outside Number.MAX_SAFE_INTEGER as strings (#45)", () => {
+    const line =
+      "id,maxSafe,unsafePos,unsafeNeg,floatVal\r\n" +
+      "110101199001011234,9007199254740991,9007199254740992,-9007199254740992,1.5e20\r\n";
+    const expected = [
+      {
+        id: "110101199001011234",
+        maxSafe: 9007199254740991,
+        unsafePos: "9007199254740992",
+        unsafeNeg: "-9007199254740992",
+        floatVal: 1.5e20,
+      },
+    ];
+
+    expect(CSV.parse(line, { header: true })).toEqual(expected);
+    expect(CSV.parse(new TextEncoder().encode(line), { header: true })).toEqual(expected);
+
+    // Also test >= 8 KB WASM SIMD path
+    const big = "id,maxSafe,unsafePos,unsafeNeg,floatVal\r\n" +
+      "110101199001011234,9007199254740991,9007199254740992,-9007199254740992,1.5e20\r\n".repeat(200);
+    const bigRows = CSV.parse(new TextEncoder().encode(big), { header: true }) as Record<string, unknown>[];
+    expect(bigRows.length).toBe(200);
+    expect(bigRows[0]).toEqual(expected[0]);
+    expect(bigRows[199]).toEqual(expected[0]);
+  });
+
+  test("skip and limit work identically across string, Uint8Array, WASM, columnar, and stream (#15)", async () => {
+    const preamble =
+      "Report: Q4 2026\r\n" +
+      "\"Multiline\r\npreamble note\"\r\n" +
+      "id,name,val\r\n" +
+      "1,alice,10\r\n" +
+      "2,bob,20\r\n" +
+      "3,carol,30\r\n" +
+      "4,dave,40\r\n";
+    const bytes = new TextEncoder().encode(preamble);
+
+    const expectedAll = [
+      { id: 1, name: "alice", val: 10 },
+      { id: 2, name: "bob", val: 20 },
+      { id: 3, name: "carol", val: 30 },
+      { id: 4, name: "dave", val: 40 },
+    ];
+    const expectedTwo = expectedAll.slice(0, 2);
+
+    // String & Uint8Array parse
+    expect(CSV.parse(preamble, { header: true, skip: 2 })).toEqual(expectedAll);
+    expect(CSV.parse(bytes, { header: true, skip: 2 })).toEqual(expectedAll);
+    expect(CSV.parse(preamble, { header: true, skip: 2, limit: 2 })).toEqual(expectedTwo);
+    expect(CSV.parse(bytes, { header: true, skip: 2, limit: 2 })).toEqual(expectedTwo);
+
+    // limit: 0 and skip past EOF
+    expect(CSV.parse(preamble, { header: true, skip: 2, limit: 0 })).toEqual([]);
+    expect(CSV.parse(preamble, { header: true, skip: 99 })).toEqual([]);
+    expect(CSV.parse(bytes, { header: true, skip: 99 })).toEqual([]);
+
+    // Columnar layout with skip + limit
+    const cols = CSV.parse(preamble, {
+      header: true,
+      skip: 2,
+      limit: 2,
+      layout: "columns",
+    }) as Record<string, Float64Array | string[]>;
+    expect(Array.from(cols.id as Float64Array)).toEqual([1, 2]);
+    expect(cols.name).toEqual(["alice", "bob"]);
+
+    // Sync stream (split into tiny 5-byte chunks across CRLF & multiline quotes)
+    const tinyByteChunks: Uint8Array[] = [];
+    for (let i = 0; i < bytes.length; i += 5) tinyByteChunks.push(bytes.subarray(i, i + 5));
+    expect(Array.from(CSV.stream(tinyByteChunks, { header: true, skip: 2, limit: 2 }))).toEqual(
+      expectedTwo
+    );
+
+    // Async ReadableStream cancels early when limit is reached
+    let pulls = 0;
+    let cancelled = false;
+    const rs = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulls === 0) {
+          controller.enqueue(bytes);
+        } else {
+          controller.enqueue(new TextEncoder().encode("5,eve,50\r\n".repeat(100)));
+        }
+        pulls++;
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const asyncOut: unknown[] = [];
+    for await (const row of CSV.stream(rs, { header: true, skip: 2, limit: 2 })) {
+      asyncOut.push(row);
+    }
+    expect(asyncOut).toEqual(expectedTwo);
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeLessThan(10);
+  });
 });

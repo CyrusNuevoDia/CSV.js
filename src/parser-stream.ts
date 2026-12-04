@@ -7,6 +7,7 @@ import {
 } from "./detect";
 import { createWASMStreamParser, parseBytes, type WASMStreamParser } from "./parser-bytes";
 import { createStringStreamState, parseStringChunk } from "./parser-string";
+import { skipRowsBytes, skipRowsString } from "./skip";
 import type {
   CSVDeserializeMap,
   CSVOptions,
@@ -382,18 +383,51 @@ class ChunkStreamMachine {
   private stringSample = "";
   private stringSplitter: StringStreamSplitter | null = null;
   private finished = false;
+  private skipRemaining: number;
+  private skipInQuote = false;
+  private skipPendingCR = false;
+  private readonly skipLineDelim: string | undefined;
+  private readonly limit: number | undefined;
+  private emittedCount = 0;
+  private readonly emitRow: (row: unknown, index: number) => void;
+  public limitReached = false;
 
   constructor(
     private readonly options: CSVOptions,
     private readonly deserialize: CSVDeserializeMap,
-    private readonly onRow: (row: unknown, index: number) => void
+    onRow: (row: unknown, index: number) => void
   ) {
     this.needDetect =
       !(options.lineDelimiter ?? options.line) ||
       !(options.cellDelimiter ?? options.delimiter);
+    this.skipRemaining =
+      options.skip !== undefined && options.skip > 0 ? Math.floor(options.skip) : 0;
+    this.skipLineDelim = options.lineDelimiter ?? options.line;
+    this.limit =
+      options.limit !== undefined ? Math.max(0, Math.floor(options.limit)) : undefined;
+    if (this.limit === 0) {
+      this.limitReached = true;
+    }
+    if (this.limit !== undefined) {
+      const lim = this.limit;
+      this.emitRow = (row: unknown, index: number) => {
+        if (this.emittedCount >= lim) {
+          this.limitReached = true;
+          return;
+        }
+        this.emittedCount++;
+        onRow(row, index);
+        if (this.emittedCount >= lim) {
+          this.limitReached = true;
+        }
+      };
+    } else {
+      this.emitRow = onRow;
+    }
   }
 
   push(chunk: unknown): void {
+    if (this.limitReached) return;
     if (chunk instanceof Uint8Array) {
       if (chunk.length === 0) return;
       if (this.mode === "unset") {
@@ -435,6 +469,38 @@ class ChunkStreamMachine {
     }
 
     // bytes-init
+    if (this.skipRemaining > 0 || this.skipPendingCR) {
+      let skipBuf = chunk;
+      if (!this.bomStripped) {
+        // Buffer up to 3 bytes if BOM could be split across tiny chunks
+        if (this.byteInitLen + chunk.length < 3) {
+          this.byteInitChunks.push(chunk);
+          this.byteInitLen += chunk.length;
+          return;
+        }
+        if (this.byteInitLen > 0) {
+          this.byteInitChunks.push(chunk);
+          skipBuf = concatChunks(this.byteInitChunks, this.byteInitLen + chunk.length);
+          this.byteInitChunks = [];
+          this.byteInitLen = 0;
+        }
+        skipBuf = stripLeadingBOMBytes(skipBuf);
+        this.bomStripped = true;
+      }
+      const res = skipRowsBytes(
+        skipBuf,
+        this.skipRemaining,
+        this.skipInQuote,
+        this.skipPendingCR,
+        this.skipLineDelim
+      );
+      this.skipRemaining = res.remaining;
+      this.skipInQuote = res.inQuote;
+      this.skipPendingCR = res.pendingCR;
+      if (res.offset >= skipBuf.length) return;
+      chunk = skipBuf.subarray(res.offset);
+    }
+
     this.byteInitChunks.push(chunk);
     this.byteInitLen += chunk.length;
     const minBootstrap = this.needDetect ? DETECT_SAMPLE_LIMIT : 3;
@@ -460,7 +526,7 @@ class ChunkStreamMachine {
   private startBytesPipeline(bootstrap: Uint8Array, isEOF: boolean): void {
     const resolvedOpts = resolveOptionsFromBytes(bootstrap, this.options);
     if (isEOF) {
-      parseBytes(bootstrap, resolvedOpts, this.deserialize, this.onRow);
+      parseBytes(bootstrap, resolvedOpts, this.deserialize, this.emitRow);
       this.finished = true;
       return;
     }
@@ -490,7 +556,7 @@ class ChunkStreamMachine {
         initialHeaders,
         castBool,
         compiledCasts,
-        this.onRow,
+        this.emitRow,
         hasHeader && resolvedOpts.columns !== undefined ? resolvedOpts.columns : null
       );
       this.mode = "bytes-wasm";
@@ -504,7 +570,7 @@ class ChunkStreamMachine {
     this.stringSplitter = new StringStreamSplitter(
       resolvedOpts,
       this.deserialize,
-      this.onRow
+      this.emitRow
     );
     this.mode = "bytes-decode";
     const piece = this.textDecoder.decode(bootstrap, { stream: true });
@@ -525,6 +591,20 @@ class ChunkStreamMachine {
         if (chunk.length === 0) return;
       }
     }
+    if (this.skipRemaining > 0 || this.skipPendingCR) {
+      const res = skipRowsString(
+        chunk,
+        this.skipRemaining,
+        this.skipInQuote,
+        this.skipPendingCR,
+        this.skipLineDelim
+      );
+      this.skipRemaining = res.remaining;
+      this.skipInQuote = res.inQuote;
+      this.skipPendingCR = res.pendingCR;
+      if (res.offset >= chunk.length) return;
+      chunk = chunk.slice(res.offset);
+    }
     this.stringSample += chunk;
     if (!this.seenNonBlank && hasNonBlankChar(chunk)) {
       this.seenNonBlank = true;
@@ -544,7 +624,7 @@ class ChunkStreamMachine {
     this.stringSplitter = new StringStreamSplitter(
       resolvedOpts,
       this.deserialize,
-      this.onRow
+      this.emitRow
     );
     this.mode = "string";
     if (bootstrap.length > 0) {
@@ -553,10 +633,10 @@ class ChunkStreamMachine {
   }
 
   finish(): void {
-    if (this.finished) return;
+    if (this.finished || this.limitReached) return;
     this.finished = true;
 
-    if (this.mode === "unset") return;
+    if (this.mode === "unset" || this.skipRemaining > 0) return;
 
     if (this.mode === "bytes-init") {
       if (this.byteInitLen === 0) return;
@@ -655,13 +735,18 @@ function runSyncCallback(
   const machine = new ChunkStreamMachine(options, deserialize, callback);
   let completed = false;
   try {
-    while (true) {
-      const next = iter.next();
-      if (next.done) break;
-      machine.push(next.value);
+    if (!machine.limitReached) {
+      while (true) {
+        const next = iter.next();
+        if (next.done) break;
+        machine.push(next.value);
+        if (machine.limitReached) break;
+      }
+      if (!machine.limitReached) {
+        machine.finish();
+        completed = true;
+      }
     }
-    machine.finish();
-    completed = true;
   } finally {
     if (!completed && typeof iter.return === "function") {
       iter.return();
@@ -680,21 +765,26 @@ function* generateSyncRows(
   });
   let completed = false;
   try {
-    while (true) {
-      const next = iter.next();
-      if (next.done) break;
-      machine.push(next.value);
-      for (let i = 0; i < batch.length; i++) {
-        yield batch[i];
+    if (!machine.limitReached) {
+      while (true) {
+        const next = iter.next();
+        if (next.done) break;
+        machine.push(next.value);
+        for (let i = 0; i < batch.length; i++) {
+          yield batch[i];
+        }
+        batch.length = 0;
+        if (machine.limitReached) break;
       }
-      batch.length = 0;
+      if (!machine.limitReached) {
+        machine.finish();
+        completed = true;
+        for (let i = 0; i < batch.length; i++) {
+          yield batch[i];
+        }
+        batch.length = 0;
+      }
     }
-    machine.finish();
-    completed = true;
-    for (let i = 0; i < batch.length; i++) {
-      yield batch[i];
-    }
-    batch.length = 0;
   } finally {
     if (!completed && typeof iter.return === "function") {
       iter.return();
@@ -711,13 +801,18 @@ async function runAsyncCallback(
   const machine = new ChunkStreamMachine(options, deserialize, callback);
   let completed = false;
   try {
-    while (true) {
-      const next = await iter.next();
-      if (next.done) break;
-      machine.push(next.value);
+    if (!machine.limitReached) {
+      while (true) {
+        const next = await iter.next();
+        if (next.done) break;
+        machine.push(next.value);
+        if (machine.limitReached) break;
+      }
+      if (!machine.limitReached) {
+        machine.finish();
+        completed = true;
+      }
     }
-    machine.finish();
-    completed = true;
   } finally {
     if (!completed && typeof iter.return === "function") {
       await iter.return();
@@ -736,21 +831,26 @@ async function* generateAsyncRows(
   });
   let completed = false;
   try {
-    while (true) {
-      const next = await iter.next();
-      if (next.done) break;
-      machine.push(next.value);
-      for (let i = 0; i < batch.length; i++) {
-        yield batch[i];
+    if (!machine.limitReached) {
+      while (true) {
+        const next = await iter.next();
+        if (next.done) break;
+        machine.push(next.value);
+        for (let i = 0; i < batch.length; i++) {
+          yield batch[i];
+        }
+        batch.length = 0;
+        if (machine.limitReached) break;
       }
-      batch.length = 0;
+      if (!machine.limitReached) {
+        machine.finish();
+        completed = true;
+        for (let i = 0; i < batch.length; i++) {
+          yield batch[i];
+        }
+        batch.length = 0;
+      }
     }
-    machine.finish();
-    completed = true;
-    for (let i = 0; i < batch.length; i++) {
-      yield batch[i];
-    }
-    batch.length = 0;
   } finally {
     if (!completed && typeof iter.return === "function") {
       await iter.return();

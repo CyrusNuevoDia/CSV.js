@@ -95,6 +95,8 @@ csv.parse(callback?) / csv.encode(callback?) / csv.forEach(callback)
 - **`cast`** (`boolean | Array<CastName | Function>`, default `true`): Cast unquoted finite numbers and `true`/`false` booleans automatically while keeping quoted cells and `""` as strings. Pass a per-column array of cast names or functions to customize.
 - **`columns`** (`readonly string[]`): Project only the requested columns, skipping slicing, decoding, and casting for all other columns.
 - **`layout`** (`"rows" | "columns"`, default `"rows"`): Return `{ [column]: Float64Array | string[] | unknown[] }` with unboxed `Float64Array` storage for numeric columns and zero per-row objects.
+- **`skip`** (`number`, default `0`): Skip the first `N` physical rows before parsing headers or data (quote-aware, useful for preamble/metadata rows).
+- **`limit`** (`number`): Stop parsing after emitting at most `N` data rows (cancels underlying streams early).
 - **`lineDelimiter`** (alias `line`): Quote-aware autodetection when parsing; `"\r\n"` when encoding.
 - **`cellDelimiter`** (alias `delimiter`): Quote-aware autodetection (`","`, `";"`, `"\t"`, `"|"`, `"^"`) when parsing; `","` when encoding.
 - **`worker`** (`"auto" | boolean | number`, client subpath only, default `"auto"` / `3 MB`): Offload payloads at or above the byte threshold to a warm module Web Worker; pass `false` to force main-thread parsing or `true` to require a worker.

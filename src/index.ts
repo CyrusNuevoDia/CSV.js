@@ -9,6 +9,7 @@ import { DEFAULT_SERIALIZE, encodeData } from "./encoder";
 import { parseBytes } from "./parser-bytes";
 import { streamCSV } from "./parser-stream";
 import { parseString } from "./parser-string";
+import { skipRowsBytes, skipRowsString } from "./skip";
 import type {
   CSVAsyncStreamInput,
   CSVCastOption,
@@ -27,6 +28,15 @@ import type {
 
 export * from "./types";
 
+function sliceColumnarResult(res: CSVColumnarResult, limit: number): CSVColumnarResult {
+  const out: CSVColumnarResult = {};
+  for (const key of Object.keys(res)) {
+    const col = res[key]!;
+    out[key] = col instanceof Float64Array ? col.subarray(0, limit) : col.slice(0, limit);
+  }
+  return out;
+}
+
 export class CSV {
   public readonly mode: "parse" | "encode";
   public readonly data: CSVParseInput | CSVEncodeInput;
@@ -37,6 +47,8 @@ export class CSV {
     cellDelimiter: string;
     columns?: readonly string[];
     layout?: "rows" | "columns";
+    skip?: number;
+    limit?: number;
   };
 
   declare public deserialize: CSVDeserializeMap;
@@ -61,14 +73,33 @@ export class CSV {
     if (this.mode === "parse") {
       let lineDelimiter: string;
       let cellDelimiter: string;
+      const skip =
+        options.skip !== undefined && options.skip > 0 ? Math.floor(options.skip) : 0;
 
       if (typeof data === "string") {
-        lineDelimiter = rawLine || detectLineDelimiter(data);
-        cellDelimiter = rawCell || detectCellDelimiter(data, lineDelimiter);
+        let sampleStr = data;
+        if (skip > 0) {
+          const clean = sampleStr.charCodeAt(0) === 0xfeff ? sampleStr.slice(1) : sampleStr;
+          const res = skipRowsString(clean, skip, false, false, rawLine);
+          sampleStr = res.remaining === 0 ? clean.slice(res.offset) : "";
+        }
+        lineDelimiter = rawLine || detectLineDelimiter(sampleStr);
+        cellDelimiter = rawCell || detectCellDelimiter(sampleStr, lineDelimiter);
       } else {
-        const bytes = data as Uint8Array;
-        lineDelimiter = rawLine || detectLineDelimiterBytes(bytes);
-        cellDelimiter = rawCell || detectCellDelimiterBytes(bytes, lineDelimiter);
+        let sampleBytes = data as Uint8Array;
+        if (skip > 0) {
+          const clean =
+            sampleBytes.length >= 3 &&
+            sampleBytes[0] === 0xef &&
+            sampleBytes[1] === 0xbb &&
+            sampleBytes[2] === 0xbf
+              ? sampleBytes.subarray(3)
+              : sampleBytes;
+          const res = skipRowsBytes(clean, skip, false, false, rawLine);
+          sampleBytes = res.remaining === 0 ? clean.subarray(res.offset) : new Uint8Array(0);
+        }
+        lineDelimiter = rawLine || detectLineDelimiterBytes(sampleBytes);
+        cellDelimiter = rawCell || detectCellDelimiterBytes(sampleBytes, lineDelimiter);
       }
 
       this.options = {
@@ -78,6 +109,8 @@ export class CSV {
         cellDelimiter,
         columns: options.columns,
         layout: options.layout,
+        skip: options.skip,
+        limit: options.limit,
       };
     } else {
       this.options = {
@@ -119,13 +152,73 @@ export class CSV {
 
     const opts: ResolvedParseOptions = this.options;
     const cb = callback as ((record: unknown, index: number) => void) | undefined;
+    const skip = opts.skip !== undefined && opts.skip > 0 ? Math.floor(opts.skip) : 0;
+    const limit =
+      opts.limit !== undefined ? Math.max(0, Math.floor(opts.limit)) : undefined;
+
+    if (limit === 0) {
+      return callback ? this : ((opts.layout === "columns" ? {} : []) as T[]);
+    }
 
     if (typeof this.data === "string") {
-      const result = parseString(this.data, opts, this.deserialize, cb);
+      let str = this.data;
+      if (skip > 0) {
+        const clean = str.charCodeAt(0) === 0xfeff ? str.slice(1) : str;
+        const res = skipRowsString(clean, skip, false, false, opts.lineDelimiter);
+        if (res.remaining > 0 || res.offset >= clean.length) {
+          return callback ? this : ((opts.layout === "columns" ? {} : []) as T[]);
+        }
+        str = clean.slice(res.offset);
+      }
+
+      if (limit !== undefined && opts.layout !== "columns") {
+        if (cb) {
+          streamCSV(str, { ...opts, skip: 0, limit }, this.deserialize, cb);
+          return this;
+        }
+        const out: T[] = [];
+        streamCSV(str, { ...opts, skip: 0, limit }, this.deserialize, (row) => {
+          out.push(row as T);
+        });
+        return out;
+      }
+
+      const result = parseString(str, opts, this.deserialize, cb);
+      if (limit !== undefined && opts.layout === "columns" && !callback) {
+        return sliceColumnarResult(result as CSVColumnarResult, limit) as unknown as T[];
+      }
       return callback ? this : (result as T[]);
     }
 
-    const result = parseBytes(this.data as Uint8Array, opts, this.deserialize, cb);
+    let bytes = this.data as Uint8Array;
+    if (skip > 0) {
+      const clean =
+        bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+          ? bytes.subarray(3)
+          : bytes;
+      const res = skipRowsBytes(clean, skip, false, false, opts.lineDelimiter);
+      if (res.remaining > 0 || res.offset >= clean.length) {
+        return callback ? this : ((opts.layout === "columns" ? {} : []) as T[]);
+      }
+      bytes = clean.subarray(res.offset);
+    }
+
+    if (limit !== undefined && opts.layout !== "columns") {
+      if (cb) {
+        streamCSV(bytes, { ...opts, skip: 0, limit }, this.deserialize, cb);
+        return this;
+      }
+      const out: T[] = [];
+      streamCSV(bytes, { ...opts, skip: 0, limit }, this.deserialize, (row) => {
+        out.push(row as T);
+      });
+      return out;
+    }
+
+    const result = parseBytes(bytes, opts, this.deserialize, cb);
+    if (limit !== undefined && opts.layout === "columns" && !callback) {
+      return sliceColumnarResult(result as CSVColumnarResult, limit) as unknown as T[];
+    }
     return callback ? this : (result as T[]);
   }
 
