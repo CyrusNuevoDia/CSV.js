@@ -116,6 +116,7 @@ function parseFloatValidatedString(str: string, start: number, end: number): num
   if (digits === 0 || (hasExp && expDigits === 0)) return undefined;
   const num = Number(str.slice(start, end));
   if (!Number.isFinite(num)) return undefined;
+  if (!hasDot && !hasExp && !Number.isSafeInteger(num)) return undefined;
   return num === 0 ? 0 : num;
 }
 
@@ -199,6 +200,7 @@ function parseFloatValidatedBytes(bytes: Uint8Array, start: number, end: number)
   if (digits === 0 || (hasExp && expDigits === 0)) return undefined;
   const num = Number(ASCII_DECODER.decode(bytes.subarray(start, end)));
   if (!Number.isFinite(num)) return undefined;
+  if (!hasDot && !hasExp && !Number.isSafeInteger(num)) return undefined;
   return num === 0 ? 0 : num;
 }
 

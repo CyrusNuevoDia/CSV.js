@@ -291,7 +291,9 @@ export function encodeData(
 
   let objectKeys: string[] | null = null;
   if (!isArrayMode && sample != null && typeof sample === "object") {
-    objectKeys = Object.keys(sample as Record<string, unknown>);
+    objectKeys = Array.isArray(headerOpt)
+      ? (headerOpt as readonly string[]).slice()
+      : Object.keys(sample as Record<string, unknown>);
   }
 
   let hasHeaderLine = false;
