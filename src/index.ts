@@ -5,7 +5,7 @@ import {
   detectLineDelimiter,
   detectLineDelimiterBytes,
 } from "./detect";
-import { DEFAULT_SERIALIZE, encodeData } from "./encoder";
+import { DEFAULT_SERIALIZE, encodeData, isColumnarInput } from "./encoder";
 import { parseBytes } from "./parser-bytes";
 import { streamCSV } from "./parser-stream";
 import { parseString } from "./parser-string";
@@ -55,7 +55,7 @@ export class CSV {
   declare public serialize: CSVSerializeMap;
 
   constructor(data: CSVParseInput | CSVEncodeInput, options: CSVOptions = {}) {
-    if (Array.isArray(data)) {
+    if (Array.isArray(data) || isColumnarInput(data)) {
       this.mode = "encode";
     } else if (typeof data === "string" || data instanceof Uint8Array) {
       this.mode = "parse";
@@ -229,7 +229,7 @@ export class CSV {
 
     const opts: ResolvedEncodeOptions = this.options;
     const result = encodeData(
-      this.data as readonly unknown[],
+      this.data as CSVEncodeInput,
       opts,
       this.serialize,
       callback

@@ -11,7 +11,9 @@ export type CSVAsyncStreamInput =
   | ReadableStream<Uint8Array | string>
   | AsyncIterable<Uint8Array | string>;
 export type CSVStreamInput = CSVSyncStreamInput | CSVAsyncStreamInput;
-export type CSVEncodeInput = readonly (readonly unknown[] | Record<string, unknown>)[];
+export type CSVEncodeInput =
+  | readonly (readonly unknown[] | Record<string, unknown>)[]
+  | Record<string, Float64Array | readonly unknown[]>;
 
 export type CSVParseCastName =
   | "String"
