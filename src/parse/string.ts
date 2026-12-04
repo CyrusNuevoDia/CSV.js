@@ -10,6 +10,7 @@ import {
   COL_MIXED,
   COL_NUM,
   COL_STR,
+  POW10_F64,
   castUnquotedString,
   compileParseCasts,
   inferValueKind,
@@ -20,21 +21,33 @@ import {
 } from "./cast";
 import {
   createObjectRowBuilder,
+  createStringUnquotedCastChunkReader,
   createStringUnquotedCastRowReader,
+  createStringUnquotedRawChunkReader,
   createStringUnquotedRawRowReader,
   type ObjectRowBuilder,
   type StringUnquotedCastRowReader,
   type StringUnquotedRawRowReader,
 } from "./row-builder";
-import type { CSVCell, CSVDeserializeMap, ResolvedParseOptions } from "./types";
+import type { CSVCell, CSVDeserializeMap, ResolvedParseOptions } from "../types";
 
 const QUOTE_CHAR = '"';
 const QUOTE_CODE = 34;
 const SAMPLE_ROWS = 10;
+const USE_SUBSTRING = typeof (globalThis as Record<string, unknown>).Bun !== "undefined";
 
-const POW10 = [
-  1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-];
+function sliceStr(s: string, start: number, end: number): string {
+  return USE_SUBSTRING ? s.substring(start, end) : s.slice(start, end);
+}
+
+// Inline charCodeAt scanning beats native indexOf on short <=8-char fields (iris, diamonds).
+function hasShortFields(text: string, pos: number, cols: number): boolean {
+  const len = text.length;
+  while (pos < len && text.charCodeAt(pos) === 10) pos++;
+  if (pos >= len) return false;
+  const nl = text.indexOf("\n", pos);
+  return (nl === -1 ? len : nl) - pos <= cols * 9;
+}
 
 function isBlankString(text: string): boolean {
   for (let i = 0, len = text.length; i < len; i++) {
@@ -65,13 +78,13 @@ function castCellByKind(
     if (first < 128 && CAST_LEAD[first] !== 0) {
       return castUnquotedString(str, start, end);
     }
-    return str.slice(start, end);
+    return sliceStr(str, start, end);
   }
   return castUnquotedString(str, start, end);
 }
 
 function unescapeQuoted(str: string, contentStart: number, contentEnd: number, hasEscaped: boolean): string {
-  const raw = str.slice(contentStart, contentEnd);
+  const raw = sliceStr(str, contentStart, contentEnd);
   return hasEscaped ? raw.replace(/""/g, '"') : raw;
 }
 
@@ -82,12 +95,12 @@ function castUnquotedNonEmpty(text: string, start: number, end: number): CSVCell
     if (lead === 1) {
       const num = parseNumberFromString(text, start, end);
       if (num !== undefined) return num;
-    } else if (lead === 2) {
+    } else if (lead === 2 && ((first === 116 && end - start === 4) || (first === 102 && end - start === 5))) {
       const bool = parseBooleanFromString(text, start, end);
       if (bool !== undefined) return bool;
     }
   }
-  return text.slice(start, end);
+  return sliceStr(text, start, end);
 }
 
 function parseUnquotedLFCompiledHeaders(
@@ -118,14 +131,14 @@ function parseUnquotedLFCompiledHeaders(
       const ch = text.charCodeAt(i);
       if (ch === delimCode) {
         if (c < headerLen) {
-          const raw = text.slice(cs, i);
+          const raw = sliceStr(text, cs, i);
           vals[c] = c < castLen ? compiledCasts[c]!(raw) : raw;
         }
         c++;
         cs = i + 1;
       } else if (ch === 10) {
         if (c < headerLen) {
-          const raw = text.slice(cs, i);
+          const raw = sliceStr(text, cs, i);
           vals[c] = c < castLen ? compiledCasts[c]!(raw) : raw;
           c++;
         }
@@ -135,7 +148,7 @@ function parseUnquotedLFCompiledHeaders(
     }
     if (i === len) {
       if (c < headerLen) {
-        const raw = text.slice(cs, len);
+        const raw = sliceStr(text, cs, len);
         vals[c] = c < castLen ? compiledCasts[c]!(raw) : raw;
         c++;
       }
@@ -177,14 +190,14 @@ function parseUnquotedLFCompiledArrays(
     for (; i < len; i++) {
       const ch = text.charCodeAt(i);
       if (ch === delimCode) {
-        const raw = text.slice(cs, i);
+        const raw = sliceStr(text, cs, i);
         const val = c < castLen ? compiledCasts[c]!(raw) : raw;
         if (c < colCount) row[c] = val;
         else row.push(val);
         c++;
         cs = i + 1;
       } else if (ch === 10) {
-        const raw = text.slice(cs, i);
+        const raw = sliceStr(text, cs, i);
         const val = c < castLen ? compiledCasts[c]!(raw) : raw;
         if (c < colCount) {
           row[c++] = val;
@@ -198,7 +211,7 @@ function parseUnquotedLFCompiledArrays(
       }
     }
     if (i === len) {
-      const raw = text.slice(cs, len);
+      const raw = sliceStr(text, cs, len);
       const val = c < castLen ? compiledCasts[c]!(raw) : raw;
       if (c < colCount) {
         row[c++] = val;
@@ -222,6 +235,7 @@ function parseUnquotedLFRawHeaders(
   startPos: number,
   delim: string,
   delimCode: number,
+  headers: readonly string[] | null,
   rowBuilder: ObjectRowBuilder,
   rawReader: StringUnquotedRawRowReader | null,
   vals: unknown[],
@@ -232,6 +246,43 @@ function parseUnquotedLFRawHeaders(
   const len = text.length;
   const headerLen = vals.length;
   let pos = startPos;
+
+  const rawChunkReader =
+    headers !== null ? createStringUnquotedRawChunkReader(headers, out !== null, hasShortFields(text, pos, headers.length)) : null;
+  if (rawChunkReader !== null) {
+    const cur = [pos, rowIndex];
+    while (cur[0]! < len) {
+      rawChunkReader(text, delim, cur, out, callback);
+      pos = cur[0]!;
+      rowIndex = cur[1]!;
+      if (pos >= len) break;
+      if (text.charCodeAt(pos) === 10) {
+        pos++;
+        cur[0] = pos;
+        continue;
+      }
+      const nl = text.indexOf("\n", pos);
+      const lineEnd = nl === -1 ? len : nl;
+      let cs = pos;
+      let c = 0;
+      for (let i = pos; i < lineEnd; i++) {
+        if (text.charCodeAt(i) === delimCode) {
+          if (c < headerLen) vals[c] = sliceStr(text, cs, i);
+          c++;
+          cs = i + 1;
+        }
+      }
+      if (c < headerLen) vals[c++] = sliceStr(text, cs, lineEnd);
+      while (c < headerLen) vals[c++] = undefined;
+      const fallbackObj = rowBuilder(vals);
+      if (out !== null) out.push(fallbackObj);
+      else callback!(fallbackObj, rowIndex++);
+      pos = nl === -1 ? len : nl + 1;
+      cur[0] = pos;
+      cur[1] = rowIndex;
+    }
+    return out ?? undefined;
+  }
 
   if (rawReader !== null) {
     while (pos < len) {
@@ -252,12 +303,12 @@ function parseUnquotedLFRawHeaders(
       let c = 0;
       for (let i = pos; i < lineEnd; i++) {
         if (text.charCodeAt(i) === delimCode) {
-          if (c < headerLen) vals[c] = text.slice(cs, i);
+          if (c < headerLen) vals[c] = sliceStr(text, cs, i);
           c++;
           cs = i + 1;
         }
       }
-      if (c < headerLen) vals[c++] = text.slice(cs, lineEnd);
+      if (c < headerLen) vals[c++] = sliceStr(text, cs, lineEnd);
       while (c < headerLen) vals[c++] = undefined;
       const fallbackObj = rowBuilder(vals);
       if (out !== null) out.push(fallbackObj);
@@ -278,17 +329,17 @@ function parseUnquotedLFRawHeaders(
     for (; i < len; i++) {
       const ch = text.charCodeAt(i);
       if (ch === delimCode) {
-        if (c < headerLen) vals[c] = text.slice(cs, i);
+        if (c < headerLen) vals[c] = sliceStr(text, cs, i);
         c++;
         cs = i + 1;
       } else if (ch === 10) {
-        if (c < headerLen) vals[c++] = text.slice(cs, i);
+        if (c < headerLen) vals[c++] = sliceStr(text, cs, i);
         pos = i + 1;
         break;
       }
     }
     if (i === len) {
-      if (c < headerLen) vals[c++] = text.slice(cs, len);
+      if (c < headerLen) vals[c++] = sliceStr(text, cs, len);
       pos = len;
     }
     while (c < headerLen) vals[c++] = undefined;
@@ -328,6 +379,32 @@ function parseUnquotedLFRawArrays(
     pos = nl === -1 ? len : nl + 1;
   }
 
+  const rawChunkReader =
+    colCount > 0 ? createStringUnquotedRawChunkReader(colCount, out !== null, hasShortFields(text, pos, colCount)) : null;
+  if (rawChunkReader !== null) {
+    const cur = [pos, rowIndex];
+    while (cur[0]! < len) {
+      rawChunkReader(text, delim, cur, out, callback);
+      pos = cur[0]!;
+      rowIndex = cur[1]!;
+      if (pos >= len) break;
+      if (text.charCodeAt(pos) === 10) {
+        pos++;
+        cur[0] = pos;
+        continue;
+      }
+      const nl = text.indexOf("\n", pos);
+      const lineEnd = nl === -1 ? len : nl;
+      const row = text.slice(pos, lineEnd).split(delim);
+      if (out !== null) out.push(row);
+      else callback!(row, rowIndex++);
+      pos = nl === -1 ? len : nl + 1;
+      cur[0] = pos;
+      cur[1] = rowIndex;
+    }
+    return out ?? undefined;
+  }
+
   while (pos < len) {
     if (text.charCodeAt(pos) === 10) {
       pos++;
@@ -340,7 +417,7 @@ function parseUnquotedLFRawArrays(
     for (; i < len; i++) {
       const ch = text.charCodeAt(i);
       if (ch === delimCode) {
-        const cell = text.slice(cs, i);
+        const cell = sliceStr(text, cs, i);
         if (c < colCount) row[c++] = cell;
         else {
           row.push(cell);
@@ -348,7 +425,7 @@ function parseUnquotedLFRawArrays(
         }
         cs = i + 1;
       } else if (ch === 10) {
-        const cell = text.slice(cs, i);
+        const cell = sliceStr(text, cs, i);
         if (c < colCount) {
           row[c++] = cell;
           if (c < colCount) row.length = c;
@@ -360,7 +437,7 @@ function parseUnquotedLFRawArrays(
       }
     }
     if (i === len) {
-      const cell = text.slice(cs, len);
+      const cell = sliceStr(text, cs, len);
       if (c < colCount) {
         row[c++] = cell;
         if (c < colCount) row.length = c;
@@ -440,6 +517,57 @@ function parseUnquotedLFCastHeaders(
   }
 
   if (pos < len && headers !== null) {
+    const charScan = pos - startPos <= sampleCount * headerLen * 9;
+    const castChunkReader = createStringUnquotedCastChunkReader(headers, kinds, out !== null, charScan);
+    if (castChunkReader !== null) {
+      const cur = [pos, rowIndex];
+      while (cur[0]! < len) {
+        castChunkReader(
+          text,
+          delim,
+          cur,
+          out,
+          callback,
+          parseNumberFromString,
+          parseBooleanFromString,
+          CAST_LEAD,
+          POW10_F64
+        );
+        pos = cur[0]!;
+        rowIndex = cur[1]!;
+        if (pos >= len) break;
+        if (text.charCodeAt(pos) === 10) {
+          pos++;
+          cur[0] = pos;
+          continue;
+        }
+        const nl = text.indexOf("\n", pos);
+        const lineEnd = nl === -1 ? len : nl;
+        let cs = pos;
+        let c = 0;
+        for (let i = pos; i < lineEnd; i++) {
+          if (text.charCodeAt(i) === delimCode) {
+            if (c < headerLen) {
+              vals[c] = i === cs ? "" : castUnquotedNonEmpty(text, cs, i);
+            }
+            c++;
+            cs = i + 1;
+          }
+        }
+        if (c < headerLen) {
+          vals[c++] = lineEnd === cs ? "" : castUnquotedNonEmpty(text, cs, lineEnd);
+        }
+        while (c < headerLen) vals[c++] = undefined;
+        const fallbackObj = rowBuilder(vals);
+        if (out !== null) out.push(fallbackObj);
+        else callback!(fallbackObj, rowIndex++);
+        pos = nl === -1 ? len : nl + 1;
+        cur[0] = pos;
+        cur[1] = rowIndex;
+      }
+      return out ?? undefined;
+    }
+
     const castReader = createStringUnquotedCastRowReader(headers, kinds);
     if (castReader !== null) {
       while (pos < len) {
@@ -518,7 +646,7 @@ function parseUnquotedLFCastHeaders(
             if (i === cs) {
               vals[c] = "";
             } else if (ok && digits > 0) {
-              const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+              const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
               vals[c] = neg && v !== 0 ? -v : v;
             } else {
               vals[c] = castUnquotedNonEmpty(text, cs, i);
@@ -537,7 +665,7 @@ function parseUnquotedLFCastHeaders(
             if (i === cs) {
               vals[c] = "";
             } else if (ok && digits > 0) {
-              const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+              const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
               vals[c] = neg && v !== 0 ? -v : v;
             } else {
               vals[c] = castUnquotedNonEmpty(text, cs, i);
@@ -566,7 +694,7 @@ function parseUnquotedLFCastHeaders(
           if (len === cs) {
             vals[c] = "";
           } else if (ok && digits > 0) {
-            const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+            const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
             vals[c] = neg && v !== 0 ? -v : v;
           } else {
             vals[c] = castUnquotedNonEmpty(text, cs, len);
@@ -610,7 +738,7 @@ function parseUnquotedLFCastHeaders(
             if (i === pos) {
               vals[c] = "";
             } else if (ok && digits > 0) {
-              const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+              const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
               vals[c] = neg && v !== 0 ? -v : v;
             } else {
               vals[c] = castUnquotedNonEmpty(text, pos, i);
@@ -622,7 +750,7 @@ function parseUnquotedLFCastHeaders(
             if (i === pos) {
               vals[c] = "";
             } else if (ok && digits > 0) {
-              const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+              const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
               vals[c] = neg && v !== 0 ? -v : v;
             } else {
               vals[c] = castUnquotedNonEmpty(text, pos, i);
@@ -648,7 +776,7 @@ function parseUnquotedLFCastHeaders(
           if (len === pos) {
             vals[c] = "";
           } else if (ok && digits > 0) {
-            const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+            const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
             vals[c] = neg && v !== 0 ? -v : v;
           } else {
             vals[c] = castUnquotedNonEmpty(text, pos, len);
@@ -730,7 +858,7 @@ function parseUnquotedLFCastHeaders(
               vals[c] =
                 first < 128 && CAST_LEAD[first] !== 0
                   ? castUnquotedNonEmpty(text, pos, i)
-                  : text.slice(pos, i);
+                  : sliceStr(text, pos, i);
             }
             pos = i + 1;
             break;
@@ -743,7 +871,7 @@ function parseUnquotedLFCastHeaders(
               vals[c] =
                 first < 128 && CAST_LEAD[first] !== 0
                   ? castUnquotedNonEmpty(text, pos, i)
-                  : text.slice(pos, i);
+                  : sliceStr(text, pos, i);
             }
             pos = i + 1;
             eol = true;
@@ -758,7 +886,7 @@ function parseUnquotedLFCastHeaders(
             vals[c] =
               first < 128 && CAST_LEAD[first] !== 0
                 ? castUnquotedNonEmpty(text, pos, len)
-                : text.slice(pos, len);
+                : sliceStr(text, pos, len);
           }
           pos = len;
           eol = true;
@@ -843,6 +971,7 @@ function parseLongUnquotedCastArrays(
 function parseUnquotedLFCastArrays(
   text: string,
   startPos: number,
+  delim: string,
   delimCode: number,
   initialColCount: number,
   out: unknown[] | null,
@@ -852,7 +981,7 @@ function parseUnquotedLFCastArrays(
   const len = text.length;
   let colCount = initialColCount;
   let colKinds: Int32Array | null = null;
-  let sampleCount = 0;
+  let sampleCount = initialColCount === 0 ? -1 : 0;
   let pos = startPos;
 
   while (pos < len && sampleCount < SAMPLE_ROWS) {
@@ -897,13 +1026,15 @@ function parseUnquotedLFCastArrays(
       pos = len;
     }
     if (colCount === 0) colCount = c;
-    if (colKinds === null || colKinds.length < c) {
-      const nextKinds: Int32Array = new Int32Array(Math.max(c, colKinds ? colKinds.length : 0));
-      if (colKinds) nextKinds.set(colKinds);
-      colKinds = nextKinds;
-    }
-    for (let k = 0; k < c; k++) {
-      colKinds[k] = mergeColumnKind(colKinds[k]!, inferValueKind(row[k]!));
+    if (sampleCount >= 0) {
+      if (colKinds === null || colKinds.length < c) {
+        const nextKinds: Int32Array = new Int32Array(Math.max(c, colKinds ? colKinds.length : 0));
+        if (colKinds) nextKinds.set(colKinds);
+        colKinds = nextKinds;
+      }
+      for (let k = 0; k < c; k++) {
+        colKinds[k] = mergeColumnKind(colKinds[k]!, inferValueKind(row[k]!));
+      }
     }
     sampleCount++;
     if (out !== null) out.push(row);
@@ -920,6 +1051,64 @@ function parseUnquotedLFCastArrays(
       if (colKinds[k] !== COL_NUM) {
         allNum = false;
         break;
+      }
+    }
+
+    if (!allNum && colCount > 0) {
+      const charScan = pos - startPos <= (sampleCount + (initialColCount === 0 ? 1 : 0)) * colCount * 9;
+      const castChunkReader = createStringUnquotedCastChunkReader(colCount, colKinds, out !== null, charScan);
+      if (castChunkReader !== null) {
+        const cur = [pos, rowIndex];
+        while (cur[0]! < len) {
+          castChunkReader(
+            text,
+            delim,
+            cur,
+            out,
+            callback,
+            parseNumberFromString,
+            parseBooleanFromString,
+            CAST_LEAD,
+            POW10_F64
+          );
+          pos = cur[0]!;
+          rowIndex = cur[1]!;
+          if (pos >= len) break;
+          if (text.charCodeAt(pos) === 10) {
+            pos++;
+            cur[0] = pos;
+            continue;
+          }
+          const nl = text.indexOf("\n", pos);
+          const lineEnd = nl === -1 ? len : nl;
+          const row = new Array<CSVCell>(colCount);
+          let cs = pos;
+          let c = 0;
+          for (let i = pos; i < lineEnd; i++) {
+            if (text.charCodeAt(i) === delimCode) {
+              const val = i === cs ? "" : castUnquotedNonEmpty(text, cs, i);
+              if (c < colCount) row[c++] = val;
+              else {
+                row.push(val);
+                c++;
+              }
+              cs = i + 1;
+            }
+          }
+          const lastVal = lineEnd === cs ? "" : castUnquotedNonEmpty(text, cs, lineEnd);
+          if (c < colCount) {
+            row[c++] = lastVal;
+            if (c < colCount) row.length = c;
+          } else {
+            row.push(lastVal);
+          }
+          if (out !== null) out.push(row);
+          else callback!(row, rowIndex++);
+          pos = nl === -1 ? len : nl + 1;
+          cur[0] = pos;
+          cur[1] = rowIndex;
+        }
+        return out ?? undefined;
       }
     }
 
@@ -946,7 +1135,7 @@ function parseUnquotedLFCastArrays(
             if (i === cs) {
               val = "";
             } else if (ok && digits > 0) {
-              const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+              const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
               val = neg && v !== 0 ? -v : v;
             } else {
               val = castUnquotedNonEmpty(text, cs, i);
@@ -966,7 +1155,7 @@ function parseUnquotedLFCastArrays(
             if (i === cs) {
               val = "";
             } else if (ok && digits > 0) {
-              const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+              const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
               val = neg && v !== 0 ? -v : v;
             } else {
               val = castUnquotedNonEmpty(text, cs, i);
@@ -999,7 +1188,7 @@ function parseUnquotedLFCastArrays(
           if (len === cs) {
             val = "";
           } else if (ok && digits > 0) {
-            const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+            const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
             val = neg && v !== 0 ? -v : v;
           } else {
             val = castUnquotedNonEmpty(text, cs, len);
@@ -1047,7 +1236,7 @@ function parseUnquotedLFCastArrays(
               if (i === pos) {
                 val = "";
               } else if (ok && digits > 0) {
-                const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+                const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
                 val = neg && v !== 0 ? -v : v;
               } else {
                 val = castUnquotedNonEmpty(text, pos, i);
@@ -1059,7 +1248,7 @@ function parseUnquotedLFCastArrays(
               if (i === pos) {
                 val = "";
               } else if (ok && digits > 0) {
-                const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+                const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
                 val = neg && v !== 0 ? -v : v;
               } else {
                 val = castUnquotedNonEmpty(text, pos, i);
@@ -1085,7 +1274,7 @@ function parseUnquotedLFCastArrays(
             if (len === pos) {
               val = "";
             } else if (ok && digits > 0) {
-              const v = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+              const v = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
               val = neg && v !== 0 ? -v : v;
             } else {
               val = castUnquotedNonEmpty(text, pos, len);
@@ -1181,7 +1370,7 @@ function parseUnquotedLFCastArrays(
                 val =
                   first < 128 && CAST_LEAD[first] !== 0
                     ? castUnquotedNonEmpty(text, pos, i)
-                    : text.slice(pos, i);
+                    : sliceStr(text, pos, i);
               }
               pos = i + 1;
               break;
@@ -1192,7 +1381,7 @@ function parseUnquotedLFCastArrays(
                 val =
                   first < 128 && CAST_LEAD[first] !== 0
                     ? castUnquotedNonEmpty(text, pos, i)
-                    : text.slice(pos, i);
+                    : sliceStr(text, pos, i);
               }
               pos = i + 1;
               eol = true;
@@ -1205,7 +1394,7 @@ function parseUnquotedLFCastArrays(
               val =
                 first < 128 && CAST_LEAD[first] !== 0
                   ? castUnquotedNonEmpty(text, pos, len)
-                  : text.slice(pos, len);
+                  : sliceStr(text, pos, len);
             }
             pos = len;
             eol = true;
@@ -1285,8 +1474,14 @@ function parseUnquotedCR(
   let crIdx = -1;
 
   while (pos < len) {
-    if (lfIdx < pos) lfIdx = nextSeparatorOffset(text, "\n", pos);
-    if (crIdx < pos) crIdx = nextSeparatorOffset(text, "\r", pos);
+    if (lfIdx < pos) {
+      const o = text.indexOf("\n", pos);
+      lfIdx = o === -1 ? len : o;
+    }
+    if (crIdx < pos) {
+      const o = text.indexOf("\r", pos);
+      crIdx = o === -1 ? len : o;
+    }
     const lineEnd = Math.min(crIdx, lfIdx);
     const nextPos = Math.min(len, lineEnd + (lfIdx === crIdx + 1 ? 2 : 1));
 
@@ -1341,26 +1536,26 @@ function parseUnquotedCR(
         const castLen = compiledCasts.length;
         for (let i = pos; i < lineEnd && col < headerLen; i++) {
           if (text.charCodeAt(i) === delimCode) {
-            const raw = text.slice(cellStart, i);
+            const raw = sliceStr(text, cellStart, i);
             vals[col] = col < castLen ? compiledCasts[col]!(raw) : raw;
             col++;
             cellStart = i + 1;
           }
         }
         if (col < headerLen) {
-          const raw = text.slice(cellStart, lineEnd);
+          const raw = sliceStr(text, cellStart, lineEnd);
           vals[col] = col < castLen ? compiledCasts[col]!(raw) : raw;
           col++;
         }
       } else if (!castBool) {
         for (let i = pos; i < lineEnd && col < headerLen; i++) {
           if (text.charCodeAt(i) === delimCode) {
-            vals[col++] = text.slice(cellStart, i);
+            vals[col++] = sliceStr(text, cellStart, i);
             cellStart = i + 1;
           }
         }
         if (col < headerLen) {
-          vals[col++] = text.slice(cellStart, lineEnd);
+          vals[col++] = sliceStr(text, cellStart, lineEnd);
         }
       } else if (sampleCount >= SAMPLE_ROWS && colKinds !== null && colKinds.length >= headerLen) {
         for (let i = pos; i < lineEnd && col < headerLen; i++) {
@@ -1407,7 +1602,7 @@ function parseUnquotedCR(
         const castLen = compiledCasts.length;
         for (let i = pos; i < lineEnd; i++) {
           if (text.charCodeAt(i) === delimCode) {
-            const raw = text.slice(cellStart, i);
+            const raw = sliceStr(text, cellStart, i);
             const val = col < castLen ? compiledCasts[col]!(raw) : raw;
             if (col < colCount) row[col] = val;
             else row.push(val);
@@ -1415,7 +1610,7 @@ function parseUnquotedCR(
             cellStart = i + 1;
           }
         }
-        const raw = text.slice(cellStart, lineEnd);
+        const raw = sliceStr(text, cellStart, lineEnd);
         const val = col < castLen ? compiledCasts[col]!(raw) : raw;
         if (col < colCount) {
           row[col++] = val;
@@ -1427,14 +1622,14 @@ function parseUnquotedCR(
       } else if (!castBool) {
         for (let i = pos; i < lineEnd; i++) {
           if (text.charCodeAt(i) === delimCode) {
-            const val = text.slice(cellStart, i);
+            const val = sliceStr(text, cellStart, i);
             if (col < colCount) row[col] = val;
             else row.push(val);
             col++;
             cellStart = i + 1;
           }
         }
-        const val = text.slice(cellStart, lineEnd);
+        const val = sliceStr(text, cellStart, lineEnd);
         if (col < colCount) {
           row[col++] = val;
           if (col < colCount) row.length = col;
@@ -1634,7 +1829,10 @@ function parseUnquotedStandard(
       const hdrs = text.slice(pos, lineEnd).split(delim);
       headers = hdrs;
       rowBuilder = createObjectRowBuilder(hdrs);
-      rawReader = createStringUnquotedRawRowReader(hdrs);
+      rawReader =
+        (!castBool && compiledCasts === null) || hasCR || streamState !== undefined
+          ? createStringUnquotedRawRowReader(hdrs)
+          : null;
       scratchValues = new Array(hdrs.length);
       if (streamState !== undefined) {
         streamState.headers = hdrs;
@@ -1660,12 +1858,12 @@ function parseUnquotedStandard(
     }
     if (!castBool) {
       return rowBuilder !== null
-        ? parseUnquotedLFRawHeaders(text, pos, delim, delimCode, rowBuilder, rawReader, scratchValues!, out, initialRowIndex, callback)
+        ? parseUnquotedLFRawHeaders(text, pos, delim, delimCode, headers, rowBuilder, rawReader, scratchValues!, out, initialRowIndex, callback)
         : parseUnquotedLFRawArrays(text, pos, delim, delimCode, initialColCount, out, initialRowIndex, callback);
     }
     return rowBuilder !== null
       ? parseUnquotedLFCastHeaders(text, pos, delim, delimCode, headers, rowBuilder, scratchValues!, out, initialRowIndex, callback)
-      : parseUnquotedLFCastArrays(text, pos, delimCode, initialColCount, out, initialRowIndex, callback);
+      : parseUnquotedLFCastArrays(text, pos, delim, delimCode, initialColCount, out, initialRowIndex, callback);
   }
 
   return parseUnquotedCR(
@@ -1714,6 +1912,8 @@ function parseGeneralFastLF(
     scratchValues = new Array(headerLen);
   }
   let needHeader = hasHeader && rowBuilder === null;
+  let trySimpleQuotes =
+    !castBool && compiledCasts === null && delim0 !== QUOTE_CODE && delim0 !== 10 && delim0 !== 13;
 
   let pos = 0;
   let rowIndex = 0;
@@ -1722,6 +1922,19 @@ function parseGeneralFastLF(
     if (text.charCodeAt(pos) === 10) {
       pos++;
       continue;
+    }
+
+    if (trySimpleQuotes && headerLen > 1 && rowBuilder !== null && !needHeader) {
+      const nl = text.indexOf("\n", pos);
+      const lineEnd = nl === -1 ? len : nl;
+      if (readRawQuotedLine(text, delim, pos, lineEnd, scratchValues!, headerLen)) {
+        const obj = rowBuilder(scratchValues!);
+        if (out !== null) out.push(obj);
+        else callback!(obj, rowIndex++);
+        pos = nl === -1 ? len : nl + 1;
+        continue;
+      }
+      trySimpleQuotes = false;
     }
 
     const useScratch = rowBuilder !== null && !needHeader;
@@ -1844,10 +2057,10 @@ function parseGeneralFastLF(
           hitEOF = true;
         }
         if (ok) {
-          cellValue = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+          cellValue = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
         } else {
           const num = parseNumberFromString(text, cellStart, i);
-          cellValue = num !== undefined ? num : text.slice(cellStart, i);
+          cellValue = num !== undefined ? num : sliceStr(text, cellStart, i);
         }
       } else {
         const cellStart = pos;
@@ -1873,14 +2086,14 @@ function parseGeneralFastLF(
         }
 
         if (needHeader) {
-          cellValue = text.slice(cellStart, cellEnd);
+          cellValue = sliceStr(text, cellStart, cellEnd);
         } else if (compiledCasts !== null) {
-          const raw = text.slice(cellStart, cellEnd);
+          const raw = sliceStr(text, cellStart, cellEnd);
           cellValue = col < compiledCasts.length ? compiledCasts[col]!(raw) : raw;
         } else if (castBool) {
           cellValue = cellStart < cellEnd ? castUnquotedNonEmpty(text, cellStart, cellEnd) : "";
         } else {
-          cellValue = text.slice(cellStart, cellEnd);
+          cellValue = sliceStr(text, cellStart, cellEnd);
         }
       }
 
@@ -2004,7 +2217,7 @@ function readRawQuotedLine(
       if (end < 0 || end >= lineEnd) end = lineEnd;
       pos = end;
     }
-    values[col] = text.slice(start, end);
+    values[col] = sliceStr(text, start, end);
     if (pos === lineEnd) return col + 1 === headerLen;
     pos++;
   }
@@ -2073,8 +2286,14 @@ function parseGeneralFastCR(
       nextQuote = text.indexOf(QUOTE_CHAR, pos);
     }
 
-    if (lfIdx < pos) lfIdx = nextSeparatorOffset(text, "\n", pos);
-    if (crIdx < pos) crIdx = nextSeparatorOffset(text, "\r", pos);
+    if (lfIdx < pos) {
+      const o = text.indexOf("\n", pos);
+      lfIdx = o === -1 ? len : o;
+    }
+    if (crIdx < pos) {
+      const o = text.indexOf("\r", pos);
+      crIdx = o === -1 ? len : o;
+    }
     let lineEnd = Math.min(crIdx, lfIdx);
     let nextLinePos = Math.min(len, lineEnd + (lfIdx === crIdx + 1 ? 2 : 1));
 
@@ -2218,8 +2437,14 @@ function parseGeneralFastCR(
         }
 
         if (!hitEOL && !hitEOF && pos > lineEnd) {
-          if (lfIdx < pos) lfIdx = nextSeparatorOffset(text, "\n", pos);
-          if (crIdx < pos) crIdx = nextSeparatorOffset(text, "\r", pos);
+          if (lfIdx < pos) {
+            const o = text.indexOf("\n", pos);
+            lfIdx = o === -1 ? len : o;
+          }
+          if (crIdx < pos) {
+            const o = text.indexOf("\r", pos);
+            crIdx = o === -1 ? len : o;
+          }
           lineEnd = Math.min(crIdx, lfIdx);
           nextLinePos = Math.min(len, lineEnd + (lfIdx === crIdx + 1 ? 2 : 1));
         }
@@ -2248,9 +2473,9 @@ function parseGeneralFastCR(
         }
 
         if (needHeader) {
-          cellValue = cellStart < cellEnd ? text.slice(cellStart, cellEnd) : "";
+          cellValue = cellStart < cellEnd ? sliceStr(text, cellStart, cellEnd) : "";
         } else if (compiledCasts !== null) {
-          const raw = cellStart < cellEnd ? text.slice(cellStart, cellEnd) : "";
+          const raw = cellStart < cellEnd ? sliceStr(text, cellStart, cellEnd) : "";
           cellValue = col < compiledCasts.length ? compiledCasts[col]!(raw) : raw;
         } else if (castBool) {
           if (cellStart >= cellEnd) {
@@ -2261,7 +2486,7 @@ function parseGeneralFastCR(
             cellValue = castUnquotedNonEmpty(text, cellStart, cellEnd);
           }
         } else {
-          cellValue = cellStart < cellEnd ? text.slice(cellStart, cellEnd) : "";
+          cellValue = cellStart < cellEnd ? sliceStr(text, cellStart, cellEnd) : "";
         }
       }
 

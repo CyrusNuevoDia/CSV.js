@@ -1,4 +1,4 @@
-import type { CSVCell, CSVCastOption, CSVDeserializeMap } from "./types";
+import type { CSVCell, CSVCastOption, CSVDeserializeMap } from "../types";
 
 export const DEFAULT_DESERIALIZE: CSVDeserializeMap = {
   string(value: string): string {
@@ -19,8 +19,9 @@ export const COL_BOOL = 2;
 export const COL_STR = 3;
 export const COL_MIXED = 4;
 
-// Lookup table for fast first-character dispatch: 1 = numeric lead, 2 = boolean lead
-export const CAST_LEAD = new Uint8Array(128);
+// Lookup table for fast first-byte dispatch: 1 = numeric lead, 2 = boolean lead.
+// Sized to 256 so Uint8Array byte lookups never need a `< 128` guard.
+export const CAST_LEAD = new Uint8Array(256);
 for (let c = 48; c <= 57; c++) CAST_LEAD[c] = 1; // 0-9
 CAST_LEAD[43] = 1; // +
 CAST_LEAD[45] = 1; // -
@@ -32,24 +33,24 @@ const POW10 = [
   1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
 ];
 
+export const POW10_F64 = new Float64Array(POW10);
+
 const ASCII_DECODER = new TextDecoder("ascii");
+const USE_SUBSTRING = typeof (globalThis as Record<string, unknown>).Bun !== "undefined";
 
-/**
- * Zero-allocation strict finite number parser over a string slice [start, end).
- * Rejects empty strings, whitespace, Infinity, NaN, and malformed syntax.
- */
-export function parseNumberFromString(str: string, start: number, end: number): number | undefined {
-  if (start >= end) return undefined;
+function sliceStr(s: string, start: number, end: number): string {
+  return USE_SUBSTRING ? s.substring(start, end) : s.slice(start, end);
+}
 
+function parseNumberFallbackString(
+  str: string,
+  start: number,
+  end: number,
+  c0: number
+): number | undefined {
   let i = start;
-  let negative = false;
-  const first = str.charCodeAt(i);
-  if (first === 45) {
-    negative = true;
-    i++;
-  } else if (first === 43) {
-    i++;
-  }
+  const negative = c0 === 45;
+  if (negative || c0 === 43) i++;
   if (i >= end) return undefined;
 
   let intPart = 0;
@@ -71,16 +72,82 @@ export function parseNumberFromString(str: string, start: number, end: number): 
       hasDot = true;
       i++;
     } else if ((ch === 101 || ch === 69) && digits > 0) {
-      return parseFloatValidatedString(str, start, end);
+      const e1 = i + 1 < end ? str.charCodeAt(i + 1) : 0;
+      if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
+        return parseFloatValidatedString(str, start, end);
+      }
+      return undefined;
     } else {
       return undefined;
     }
   }
 
   if (digits === 0) return undefined;
-  let val = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+  let val = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
   if (negative && val !== 0) val = -val;
   return val;
+}
+
+/**
+ * Zero-allocation strict finite number parser over a string slice [start, end).
+ * Rejects empty strings, whitespace, Infinity, NaN, and malformed syntax.
+ */
+export function parseNumberFromString(str: string, start: number, end: number): number | undefined {
+  const len = end - start;
+  if (len <= 0) return undefined;
+
+  let i = start;
+  let neg = false;
+  let c0 = str.charCodeAt(i);
+  if (c0 === 45) {
+    if (len === 1) return undefined;
+    neg = true;
+    i++;
+    c0 = str.charCodeAt(i);
+  }
+  const numStart = i;
+  if (c0 >= 48 && c0 <= 57) {
+    let acc = c0 - 48;
+    for (i++; i < end; i++) {
+      const ch = str.charCodeAt(i);
+      const d = ch - 48;
+      if (d >= 0 && d <= 9) {
+        acc = acc * 10 + d;
+      } else if (ch === 46) {
+        const fracDigits = end - i - 1;
+        for (i++; i < end; i++) {
+          const fc = str.charCodeAt(i);
+          const fd = fc - 48;
+          if (fd >= 0 && fd <= 9) {
+            acc = acc * 10 + fd;
+          } else if (fc === 101 || fc === 69) {
+            const e1 = i + 1 < end ? str.charCodeAt(i + 1) : 0;
+            if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
+              return parseFloatValidatedString(str, start, end);
+            }
+            return undefined;
+          } else {
+            return undefined;
+          }
+        }
+        if (end - numStart > 16) return parseFloatValidatedString(str, start, end);
+        const val = fracDigits > 0 ? acc / POW10_F64[fracDigits]! : acc;
+        return neg && val !== 0 ? -val : val;
+      } else if (ch === 101 || ch === 69) {
+        const e1 = i + 1 < end ? str.charCodeAt(i + 1) : 0;
+        if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
+          return parseFloatValidatedString(str, start, end);
+        }
+        return undefined;
+      } else {
+        return undefined;
+      }
+    }
+    if (end - numStart > 15) return parseFloatValidatedString(str, start, end);
+    return neg && acc !== 0 ? -acc : acc;
+  }
+
+  return parseNumberFallbackString(str, start, end, str.charCodeAt(start));
 }
 
 function parseFloatValidatedString(str: string, start: number, end: number): number | undefined {
@@ -120,21 +187,15 @@ function parseFloatValidatedString(str: string, start: number, end: number): num
   return num === 0 ? 0 : num;
 }
 
-/**
- * Zero-allocation strict finite number parser directly over Uint8Array bytes [start, end).
- */
-export function parseNumberFromBytes(bytes: Uint8Array, start: number, end: number): number | undefined {
-  if (start >= end) return undefined;
-
+function parseNumberFallbackBytes(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  b0: number
+): number | undefined {
   let i = start;
-  let negative = false;
-  const first = bytes[i]!;
-  if (first === 45) {
-    negative = true;
-    i++;
-  } else if (first === 43) {
-    i++;
-  }
+  const negative = b0 === 45;
+  if (negative || b0 === 43) i++;
   if (i >= end) return undefined;
 
   let intPart = 0;
@@ -156,16 +217,81 @@ export function parseNumberFromBytes(bytes: Uint8Array, start: number, end: numb
       hasDot = true;
       i++;
     } else if ((b === 101 || b === 69) && digits > 0) {
-      return parseFloatValidatedBytes(bytes, start, end);
+      const e1 = i + 1 < end ? bytes[i + 1]! : 0;
+      if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
+        return parseFloatValidatedBytes(bytes, start, end);
+      }
+      return undefined;
     } else {
       return undefined;
     }
   }
 
   if (digits === 0) return undefined;
-  let val = hasDot && fracDigits > 0 ? intPart / POW10[fracDigits]! : intPart;
+  let val = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
   if (negative && val !== 0) val = -val;
   return val;
+}
+
+/**
+ * Zero-allocation strict finite number parser directly over Uint8Array bytes [start, end).
+ */
+export function parseNumberFromBytes(bytes: Uint8Array, start: number, end: number): number | undefined {
+  const len = end - start;
+  if (len <= 0) return undefined;
+
+  let i = start;
+  let neg = false;
+  let b0 = bytes[i]!;
+  if (b0 === 45) {
+    if (len === 1) return undefined;
+    neg = true;
+    i++;
+    b0 = bytes[i]!;
+  }
+  const numStart = i;
+  if (b0 >= 48 && b0 <= 57) {
+    let acc = b0 - 48;
+    for (i++; i < end; i++) {
+      const b = bytes[i]!;
+      const d = b - 48;
+      if (d >= 0 && d <= 9) {
+        acc = acc * 10 + d;
+      } else if (b === 46) {
+        const fracDigits = end - i - 1;
+        for (i++; i < end; i++) {
+          const fb = bytes[i]!;
+          const fd = fb - 48;
+          if (fd >= 0 && fd <= 9) {
+            acc = acc * 10 + fd;
+          } else if (fb === 101 || fb === 69) {
+            const e1 = i + 1 < end ? bytes[i + 1]! : 0;
+            if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
+              return parseFloatValidatedBytes(bytes, start, end);
+            }
+            return undefined;
+          } else {
+            return undefined;
+          }
+        }
+        if (end - numStart > 16) return parseFloatValidatedBytes(bytes, start, end);
+        const val = fracDigits > 0 ? acc / POW10_F64[fracDigits]! : acc;
+        return neg && val !== 0 ? -val : val;
+      } else if (b === 101 || b === 69) {
+        const e1 = i + 1 < end ? bytes[i + 1]! : 0;
+        if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
+          return parseFloatValidatedBytes(bytes, start, end);
+        }
+        return undefined;
+      } else {
+        return undefined;
+      }
+    }
+    if (end - numStart > 15) return parseFloatValidatedBytes(bytes, start, end);
+    return neg && acc !== 0 ? -acc : acc;
+  }
+
+  return parseNumberFallbackBytes(bytes, start, end, bytes[start]!);
 }
 
 function parseFloatValidatedBytes(bytes: Uint8Array, start: number, end: number): number | undefined {
@@ -265,7 +391,7 @@ export function castUnquotedString(str: string, start: number, end: number): CSV
       if (bool !== undefined) return bool;
     }
   }
-  return str.slice(start, end);
+  return sliceStr(str, start, end);
 }
 
 export function castUnquotedBytes(
@@ -275,16 +401,13 @@ export function castUnquotedBytes(
   decodeSlice: (bytes: Uint8Array, start: number, end: number) => string
 ): CSVCell {
   if (start >= end) return "";
-  const first = bytes[start]!;
-  if (first < 128) {
-    const lead = CAST_LEAD[first]!;
-    if (lead === 1) {
-      const num = parseNumberFromBytes(bytes, start, end);
-      if (num !== undefined) return num;
-    } else if (lead === 2) {
-      const bool = parseBooleanFromBytes(bytes, start, end);
-      if (bool !== undefined) return bool;
-    }
+  const lead = CAST_LEAD[bytes[start]!]!;
+  if (lead === 1) {
+    const num = parseNumberFromBytes(bytes, start, end);
+    if (num !== undefined) return num;
+  } else if (lead === 2) {
+    const bool = parseBooleanFromBytes(bytes, start, end);
+    if (bool !== undefined) return bool;
   }
   return decodeSlice(bytes, start, end);
 }

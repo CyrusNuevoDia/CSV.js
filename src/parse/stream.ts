@@ -5,14 +5,14 @@ import {
   detectLineDelimiter,
   detectLineDelimiterBytes,
 } from "./detect";
-import { createWASMStreamParser, parseBytes, skipRowsBytes, skipRowsString, type WASMStreamParser } from "./parser-bytes";
-import { createStringStreamState, parseStringChunk } from "./parser-string";
+import { createWASMStreamParser, parseBytes, skipRowsBytes, skipRowsString, type WASMStreamParser } from "./bytes";
+import { createStringStreamState, parseStringChunk } from "./string";
 import type {
   CSVDeserializeMap,
   CSVOptions,
   CSVStreamInput,
   ResolvedParseOptions,
-} from "./types";
+} from "../types";
 import { getWASMSIMDScanner } from "./wasm-simd";
 
 const LIMIT_REACHED = Symbol();
@@ -96,12 +96,10 @@ function resolveOptionsFromBytes(
   sample: Uint8Array,
   options: CSVOptions
 ): ResolvedParseOptions {
-  const header = options.header != null ? options.header : false;
+  const header = options.header != null ? options.header : true;
   const cast = options.cast != null ? options.cast : true;
-  const rawLine = options.lineDelimiter ?? options.line;
-  const rawCell = options.cellDelimiter ?? options.delimiter;
-  const lineDelimiter = rawLine || detectLineDelimiterBytes(sample);
-  const cellDelimiter = rawCell || detectCellDelimiterBytes(sample, lineDelimiter);
+  const lineDelimiter = options.newline || detectLineDelimiterBytes(sample);
+  const cellDelimiter = options.delimiter || detectCellDelimiterBytes(sample, lineDelimiter);
   return { header, cast, lineDelimiter, cellDelimiter, columns: options.columns };
 }
 
@@ -109,12 +107,10 @@ function resolveOptionsFromString(
   sample: string,
   options: CSVOptions
 ): ResolvedParseOptions {
-  const header = options.header != null ? options.header : false;
+  const header = options.header != null ? options.header : true;
   const cast = options.cast != null ? options.cast : true;
-  const rawLine = options.lineDelimiter ?? options.line;
-  const rawCell = options.cellDelimiter ?? options.delimiter;
-  const lineDelimiter = rawLine || detectLineDelimiter(sample);
-  const cellDelimiter = rawCell || detectCellDelimiter(sample, lineDelimiter);
+  const lineDelimiter = options.newline || detectLineDelimiter(sample);
+  const cellDelimiter = options.delimiter || detectCellDelimiter(sample, lineDelimiter);
   return { header, cast, lineDelimiter, cellDelimiter, columns: options.columns };
 }
 
@@ -395,12 +391,10 @@ class ChunkStreamMachine {
     onRow: (row: unknown, index: number) => void,
     private maxBatchSize = Infinity
   ) {
-    this.needDetect =
-      !(options.lineDelimiter ?? options.line) ||
-      !(options.cellDelimiter ?? options.delimiter);
+    this.needDetect = !options.newline || !options.delimiter;
     this.skipRemaining =
       options.skip !== undefined && options.skip > 0 ? Math.floor(options.skip) : 0;
-    this.skipLineDelim = options.lineDelimiter ?? options.line;
+    this.skipLineDelim = options.newline;
     const limit =
       options.limit !== undefined ? Math.max(0, Math.floor(options.limit)) : undefined;
     this.limitReached = limit === 0;
@@ -937,7 +931,7 @@ export function streamCSV(
   if (
     callback && source instanceof Uint8Array && source.length < DETECT_SAMPLE_LIMIT &&
     options.skip === undefined && options.limit === undefined &&
-    (!(options.lineDelimiter ?? options.line) || !(options.cellDelimiter ?? options.delimiter))
+    (!options.newline || !options.delimiter)
   ) {
     // A complete input shorter than the detection sample would only parse at EOF.
     const bytes = stripLeadingBOMBytes(source);

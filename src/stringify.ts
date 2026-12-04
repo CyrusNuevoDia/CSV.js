@@ -1,4 +1,4 @@
-import type { CSVSerializeMap, ResolvedEncodeOptions } from "./types";
+import type { CSVEncodeInput, CSVOptions, CSVSerializeMap, ResolvedEncodeOptions } from "./types";
 
 export type CSVColumnarEncodeInput = Record<string, Float64Array | readonly unknown[]>;
 
@@ -34,7 +34,8 @@ const JIT_CACHE_MAX = 64;
 const TREE_BATCH_SIZE = 256;
 const V8_FLAT_BATCH_SIZE = 512;
 const V8_FLATTEN_ROW_THRESHOLD = 1024;
-const SCHEMA_SAMPLE_COUNT = 5;
+const MIN_SCHEMA_SAMPLE_COUNT = 5;
+const SCHEMA_SAMPLE_COUNT = 16;
 const MIN_PROFILE_ROWS = 17;
 
 // JSC (Bun) uses cheap lazy rope strings where batched `+=` is fastest, whereas V8
@@ -45,25 +46,29 @@ const USE_ROPE_CONCAT =
 
 // For a narrow range of decimal measurements, the cent value usually identifies
 // a reusable spelling. Compare the original number so collisions never round it.
-const DECIMAL_SLOTS = 1024;
-let decimalCache: { values: Float64Array; texts: (string | undefined)[] } | undefined;
+const DECIMAL_SLOTS = 8192;
+let decimalValues: Float64Array | undefined;
+let decimalTexts: (string | undefined)[] | undefined;
+
+function ensureDecimalCache(): void {
+  if (decimalValues === undefined) {
+    decimalValues = new Float64Array(DECIMAL_SLOTS);
+    decimalTexts = new Array<string | undefined>(DECIMAL_SLOTS);
+  }
+}
 
 function formatDecimal(value: number): string | number {
-  if (typeof value !== "number" || value === (value | 0)) return value;
+  if (value === (value | 0)) return value;
   const cents = Math.round(value * 100);
   if (cents / 100 !== value) return value;
-  const cache = decimalCache ??= {
-    values: new Float64Array(DECIMAL_SLOTS),
-    texts: new Array<string>(DECIMAL_SLOTS),
-  };
   const slot = cents & (DECIMAL_SLOTS - 1);
-  if (cache.values[slot] !== value) {
-    cache.values[slot] = value;
+  if (decimalValues![slot] !== value) {
+    decimalValues![slot] = value;
     // A first occurrence can use native interpolation without retaining a string.
-    cache.texts[slot] = undefined;
+    decimalTexts![slot] = undefined;
     return value;
   }
-  return cache.texts[slot] ??= String(value);
+  return decimalTexts![slot] ??= String(value);
 }
 
 function escapeQuotes(str: string): string {
@@ -258,7 +263,8 @@ function inferObjectSchemaTags(
 ): string {
   const len = data.length;
   const kLen = keys.length;
-  const sampleCount = len < SCHEMA_SAMPLE_COUNT ? len : SCHEMA_SAMPLE_COUNT;
+  const maxSamples = len >= 2000 ? SCHEMA_SAMPLE_COUNT : MIN_SCHEMA_SAMPLE_COUNT;
+  const sampleCount = len < maxSamples ? len : maxSamples;
   const step = sampleCount > 1 ? Math.floor((len - 1) / (sampleCount - 1)) : 1;
 
   const samples = !jitDisabled && len >= MIN_PROFILE_ROWS ? new Array<unknown>(sampleCount) : null;
@@ -268,7 +274,19 @@ function inferObjectSchemaTags(
     let tag = "";
     for (let s = 0; s < sampleCount; s++) {
       const idx = s === sampleCount - 1 ? len - 1 : s * step;
-      const v = data[idx]![key];
+      const row = data[idx]!;
+      let desc: PropertyDescriptor | undefined;
+      try {
+        desc = Object.getOwnPropertyDescriptor(row, key);
+      } catch {
+        tag = "x";
+        break;
+      }
+      if (!desc || !("value" in desc)) {
+        tag = "x";
+        break;
+      }
+      const v = desc.value;
       if (samples !== null) samples[s] = v;
       const t = typeof v;
       const cur = t === "string" ? "s" : t === "number" ? "n" : t === "boolean" ? "b" : "x";
@@ -289,15 +307,20 @@ function inferArraySchemaTags(
   cols: number
 ): string {
   const len = data.length;
-  const sampleCount = len < SCHEMA_SAMPLE_COUNT ? len : SCHEMA_SAMPLE_COUNT;
-  const step = sampleCount > 1 ? Math.floor((len - 1) / (sampleCount - 1)) : 1;
+  // Skip row 0 when profiling non-trivial arrays so a string header row
+  // (e.g. from parse with header: false) does not mask numeric columns below it.
+  const startIdx = len >= MIN_PROFILE_ROWS ? 1 : 0;
+  const span = len - startIdx;
+  const maxSamples = len >= 2000 ? SCHEMA_SAMPLE_COUNT : MIN_SCHEMA_SAMPLE_COUNT;
+  const sampleCount = span < maxSamples ? span : maxSamples;
+  const step = sampleCount > 1 ? Math.floor((span - 1) / (sampleCount - 1)) : 1;
 
   const samples = !jitDisabled && len >= MIN_PROFILE_ROWS ? new Array<unknown>(sampleCount) : null;
   let tags = "";
   for (let c = 0; c < cols; c++) {
     let tag = "";
     for (let s = 0; s < sampleCount; s++) {
-      const idx = s === sampleCount - 1 ? len - 1 : s * step;
+      const idx = s === sampleCount - 1 ? len - 1 : startIdx + s * step;
       const row = data[idx]!;
       if (row.length !== cols) {
         tag = "x";
@@ -335,6 +358,11 @@ function buildSpecializedRowParts(
   const guards: string[] = [];
   const fastExprs = new Array<string>(count);
   const slowExprs = new Array<string>(count);
+  let strColCount = 0;
+  for (let i = 0; i < count; i++) {
+    if (tags[i] === "s") strColCount++;
+  }
+  const inlineStrQuote = strColCount <= 4;
 
   for (let i = 0; i < count; i++) {
     const v = `v${i}`;
@@ -342,9 +370,10 @@ function buildSpecializedRowParts(
     const tag = tags[i];
     let separator = i + 1 < count ? dLit : "";
     const genericCell =
-      `(${v} == null ? '' : typeof ${v} === 'string' ? ` +
-      `('"' + esc(${v}) + '"') : ` +
-      `(typeof ${v} === 'number' || typeof ${v} === 'boolean') ? ${v} : '"' + esc(String(${v})) + '"')`;
+      `(typeof ${v} === 'string' ? ` +
+      `('"' + (${v}.indexOf('"') === -1 ? ${v} : esc(${v})) + '"') : ` +
+      `(typeof ${v} === 'number' || typeof ${v} === 'boolean') ? ${v} : ` +
+      `${v} == null ? '' : '"' + esc(String(${v})) + '"')`;
 
     if (tag === "i" || tag === "I") {
       if (tag === "i") guards.push(`typeof ${v} === 'number'`);
@@ -364,8 +393,13 @@ function buildSpecializedRowParts(
       guards.push(`typeof ${v} === 'string'`);
       fastExprs[i] = `"\${esc(${v})}"`;
     } else if (tag === "s") {
-      guards.push(`typeof ${v} === 'string' && ${v}.indexOf('"') === -1`);
-      fastExprs[i] = `"\${${v}}"`;
+      if (inlineStrQuote) {
+        guards.push(`typeof ${v} === 'string'`);
+        fastExprs[i] = `"\${${v}.indexOf('"') === -1 ? ${v} : esc(${v})}"`;
+      } else {
+        guards.push(`typeof ${v} === 'string' && ${v}.indexOf('"') === -1`);
+        fastExprs[i] = `"\${${v}}"`;
+      }
     } else if (tag === "n") {
       guards.push(`typeof ${v} === 'number'`);
       fastExprs[i] = `\${${v}}`;
@@ -430,9 +464,65 @@ type RangeTree<Data, Extra extends unknown[]> = (
   ...extra: Extra
 ) => string;
 
+const DEC_PROBE_ROWS = 16;
+const decProbePages = new Set<number>();
+
+function checkDecimalProbeVal(val: unknown): boolean {
+  if (typeof val !== "number") return true;
+  const cents = Math.round(val * 100);
+  if (cents / 100 !== val) return false;
+  decProbePages.add(Math.floor(cents / DECIMAL_SLOTS));
+  return true;
+}
+
+function encodeProbePrefix<Data>(
+  tags: string,
+  delim: string,
+  nl: string,
+  readCell: (data: Data, row: number, col: number) => unknown,
+  colCount: number,
+  fallbackRow: ((data: Data, row: number) => string | null) | null,
+  data: Data,
+  start: number,
+  end: number,
+  header: string,
+  hasHeader: boolean
+): { text: string; narrow: boolean } {
+  decProbePages.clear();
+  let narrow = true;
+  let out = header;
+  for (let r = start; r < end; r++) {
+    let line: string;
+    const fb = fallbackRow !== null ? fallbackRow(data, r) : null;
+    if (fb !== null) {
+      line = fb;
+    } else {
+      let rowStr = "";
+      for (let c = 0; c < colCount; c++) {
+        const val = readCell(data, r, c);
+        const tag = tags[c];
+        if ((tag === "d" || tag === "D") && !checkDecimalProbeVal(val)) {
+          narrow = false;
+        }
+        if (c > 0) rowStr += delim;
+        rowStr += encodeCellDefault(val);
+      }
+      line = rowStr;
+    }
+    if (r === start && !hasHeader) out = line;
+    else out += nl + line;
+  }
+  return { text: out, narrow };
+}
+
 function confirmDecimalRange<Data, Extra extends unknown[]>(
   compiled: RangeTree<Data, Extra>,
   tags: string,
+  delim: string,
+  nl: string,
+  colCount: number,
+  readCell: (data: Data, row: number, col: number) => unknown,
+  fallbackRow: ((data: Data, row: number) => string | null) | null,
   compileNative: (tags: string) => RangeTree<Data, Extra> | null,
   captureColumns?: (data: Data) => Data
 ): RangeTree<Data, Extra> {
@@ -441,22 +531,16 @@ function confirmDecimalRange<Data, Extra extends unknown[]>(
   const nativeTags = tags.replaceAll("d", "n").replaceAll("D", "f");
   let native: RangeTree<Data, Extra> | null = null;
   return (data, start, end, header, hasHeader, format, ...extra) => {
+    ensureDecimalCache();
     if (end - start <= 256) return compiled(data, start, end, header, hasHeader, format, ...extra);
-    // Encode the prefix once. A narrow cent range can span at most two cache
-    // pages per field. A mismatch routes the rest through native interpolation.
+    // Encode the prefix without passing a probe closure into `compiled`, keeping
+    // `compiled`'s `fmt` parameter 100% monomorphic (`formatDecimal`) for JSC FTL inlining.
     const input = captureColumns ? captureColumns(data) : data;
-    const pages = new Set<number>();
-    let narrow = true;
-    const prefixEnd = start + 16;
-    const probe = (value: number): number => {
-      if (typeof value !== "number") return value;
-      const cents = Math.round(value * 100);
-      if (cents / 100 !== value) narrow = false;
-      else pages.add(Math.floor(cents / DECIMAL_SLOTS));
-      return value;
-    };
-    const prefix = compiled(input, start, prefixEnd, header, hasHeader, probe, ...extra);
-    const rest = narrow && pages.size <= 2 * count
+    const prefixEnd = start + DEC_PROBE_ROWS;
+    const { text: prefix, narrow } = encodeProbePrefix(
+      tags, delim, nl, readCell, colCount, fallbackRow, input, start, prefixEnd, header, hasHeader
+    );
+    const rest = narrow && decProbePages.size <= 2 * count
       ? compiled
       : (native ??= compileNative(nativeTags)) ?? compiled;
     return rest(input, prefixEnd, end, prefix, true, format, ...extra);
@@ -502,8 +586,15 @@ function getObjectTreeEncoder(
       body
     ) as CompiledObjectTreeFn;
     const schemaKeys = /[dD]/.test(tags) ? keys.slice() : keys;
-    const tree = confirmDecimalRange(fn, tags, (native) =>
-      getObjectTreeEncoder(schemaKeys, native, delim, nl)
+    const tree = confirmDecimalRange(
+      fn,
+      tags,
+      delim,
+      nl,
+      schemaKeys.length,
+      (data, r, c) => data[r]![schemaKeys[c]!],
+      null,
+      (native) => getObjectTreeEncoder(schemaKeys, native, delim, nl)
     );
     cacheSet(objectTreeCache, cacheKey, tree);
     return tree;
@@ -536,6 +627,7 @@ function getObjectStreamEncoder(
       `for (var r = 0; r < len; r++) {` +
       `var o = data[r]; var ${varsDecl}; cb(${rowExpr}, idx++);` +
       `}`;
+    if (/[dD]/.test(tags)) ensureDecimalCache();
     const fn = new Function("data", "cb", "idx", "fmt", "esc", body) as CompiledObjectStreamFn;
     cacheSet(objectStreamCache, cacheKey, fn);
     return fn;
@@ -590,7 +682,16 @@ function getArrayTreeEncoder(
       "delim",
       body
     ) as CompiledArrayTreeFn;
-    const tree = confirmDecimalRange(fn, tags, (native) => getArrayTreeEncoder(cols, native, delim, nl));
+    const tree = confirmDecimalRange(
+      fn,
+      tags,
+      delim,
+      nl,
+      cols,
+      (data, r, c) => data[r]![c],
+      (data, r) => (data[r]!.length === cols ? null : encodeArrayRowDefault(data[r]!, delim)),
+      (native) => getArrayTreeEncoder(cols, native, delim, nl)
+    );
     cacheSet(arrayTreeCache, cacheKey, tree);
     return tree;
   } catch {
@@ -898,7 +999,8 @@ function inferColumnarSchemaTags(
   rowCount: number
 ): string {
   const cLen = cols.length;
-  const sampleCount = rowCount < SCHEMA_SAMPLE_COUNT ? rowCount : SCHEMA_SAMPLE_COUNT;
+  const maxSamples = rowCount >= 2000 ? SCHEMA_SAMPLE_COUNT : MIN_SCHEMA_SAMPLE_COUNT;
+  const sampleCount = rowCount < maxSamples ? rowCount : maxSamples;
   const step = sampleCount > 1 ? Math.floor((rowCount - 1) / (sampleCount - 1)) : 1;
 
   const samples = !jitDisabled && rowCount >= MIN_PROFILE_ROWS ? new Array<unknown>(sampleCount) : null;
@@ -983,7 +1085,13 @@ function getColumnarTreeEncoder(
       body
     ) as CompiledColumnarTreeFn;
     const tree = confirmDecimalRange(
-      fn, tags,
+      fn,
+      tags,
+      delim,
+      nl,
+      colsCount,
+      (columns, r, c) => columns[c]![r],
+      null,
       (native) => getColumnarTreeEncoder(colsCount, native, delim, nl),
       (columns) => {
         // Both parts of one range must observe the same column references.
@@ -1308,4 +1416,32 @@ export function encodeData(
   }
 
   return undefined;
+}
+
+export function defaultEncodeHeader(data: unknown): boolean {
+  if (isColumnarInput(data)) return true;
+  if (Array.isArray(data) && data.length > 0) {
+    const first = data[0];
+    return first !== null && typeof first === "object" && !Array.isArray(first);
+  }
+  return false;
+}
+
+export function resolveEncodeOptions(
+  data: unknown,
+  options?: CSVOptions
+): ResolvedEncodeOptions {
+  return {
+    header: options?.header != null ? options.header : defaultEncodeHeader(data),
+    cast: options?.cast != null ? options.cast : true,
+    lineDelimiter: options?.newline || "\r\n",
+    cellDelimiter: options?.delimiter || ",",
+  };
+}
+
+export function stringify(data: CSVEncodeInput, options?: CSVOptions): string {
+  if (!Array.isArray(data) && !isColumnarInput(data)) {
+    throw new Error("Incompatible format!");
+  }
+  return encodeData(data, resolveEncodeOptions(data, options), DEFAULT_SERIALIZE)!;
 }

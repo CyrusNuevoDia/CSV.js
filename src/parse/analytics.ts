@@ -1,5 +1,5 @@
 import type { ObjectRowBuilder } from "./row-builder";
-import type { CSVColumnData, CSVColumnarResult } from "./types";
+import type { CSVColumnData, CSVColumnarResult } from "../types";
 
 export interface ColumnProjection {
   readonly names: string[];
@@ -125,10 +125,19 @@ export class ColumnarCollector {
   rowCount = 0;
   /** @internal */
   modeVersion = 0;
+  /** @internal */
+  private initCap = INITIAL_COL_CAP;
 
   constructor(hasHeaders: boolean, allowNumeric: boolean) {
     this.hasHeaders = hasHeaders;
     this.allowNumeric = allowNumeric;
+  }
+
+  /** @internal */
+  setInitialRowEstimate(rows: number): void {
+    if (rows > INITIAL_COL_CAP) {
+      this.initCap = rows < 262144 ? rows : 262144;
+    }
   }
 
   initHeaders(headers: readonly string[], projection: ColumnProjection | null): void {
@@ -251,13 +260,15 @@ export class ColumnarCollector {
         if (mode === MODE_ARR) {
           arrCols[c]![0] = val;
         } else if (typeof val === "number") {
-          const buf = new Float64Array(INITIAL_COL_CAP);
+          const buf = new Float64Array(this.initCap);
           buf[0] = val;
           f64Cols[c] = buf;
           modes[c] = MODE_F64;
           this.modeVersion++;
         } else {
-          arrCols[c] = [val];
+          const arr = new Array<unknown>(this.initCap);
+          arr[0] = val;
+          arrCols[c] = arr;
           modes[c] = MODE_ARR;
           this.modeVersion++;
         }

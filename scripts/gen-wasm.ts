@@ -1,16 +1,16 @@
 /**
  * Generates the inline WebAssembly SIMD128 structural scanner module bytes and
- * writes `src/wasm-simd-bytes.ts` (zero external WABT/Rust dependencies).
+ * writes `src/parse/wasm-simd-bytes.ts` (zero external WABT/Rust dependencies).
  *
  * Linear memory layout (shared 24 pages = 1.5 MiB):
  * - Byte 0 (i32): hasNonAscii (0 or non-zero bitmask if any byte >= 0x80)
  * - Byte 4 (i32): hasQuotes   (0 or non-zero bitmask if any '"' appeared)
  * - Byte 64..262207: input chunk buffer (256 KiB)
- * - Byte 262208..1310783: structural tape Uint32Array (up to 262,144 events)
+ * - Byte 262208..1310847: structural tape Uint32Array (up to 262,144 events + 64B tail padding)
  *   Each u32 event = (pos << 2) | kind:
  *     0 = delim, 1 = '\n', 2 = '\r', 3 = '"'
- * - Byte 1310784..1314879: one non-ASCII flag per 64-byte input block
- * - Byte 1314880..1315135: structural kind lookup indexed by byte
+ * - Byte 1310848..1314943: one non-ASCII flag per 64-byte input block
+ * - Byte 1314944..1315199: structural kind lookup indexed by byte
  *
  * Exported function:
  *   scan(len: i32, delim: i32) -> eventCount: i32
@@ -82,6 +82,7 @@ const OP_I32_OR = 0x72;
 const OP_I32_SHL = 0x74;
 const OP_I32_SHR_U = 0x76;
 const OP_I64_CTZ = 0x7a;
+const OP_I64_POPCNT = 0x7b;
 const OP_I64_SUB = 0x7d;
 const OP_I64_AND = 0x83;
 const OP_I64_OR = 0x84;
@@ -104,7 +105,7 @@ const VOID = 0x40;
 export const INPUT_OFFSET = 64;
 export const TAPE_OFFSET = 262208;
 export const CHUNK_SIZE = 262144;
-export const NON_ASCII_MAP_OFFSET = TAPE_OFFSET + CHUNK_SIZE * 4;
+export const NON_ASCII_MAP_OFFSET = TAPE_OFFSET + CHUNK_SIZE * 4 + 64;
 const KIND_OFFSET = NON_ASCII_MAP_OFFSET + (CHUNK_SIZE >>> 6);
 
 export function buildWasmModule(): Uint8Array {
@@ -218,8 +219,7 @@ export function buildWasmModule(): Uint8Array {
   push(SIMD, V128_LOAD, 0x00, ...uleb(INPUT_OFFSET + 48));
   localSet(22); // c3
 
-  // vBlockOr = (c0 | c1) | (c2 | c3); vAccOr |= vBlockOr
-  // nonAsciiMap[i >>> 6] = i8x16.bitmask(vBlockOr) != 0
+  // vAccOr |= (c0 | c1) | (c2 | c3); populate nonAsciiMap lazily at chunk end only when non-ASCII exists.
   localGet(19);
   localGet(20);
   push(SIMD, V128_OR);
@@ -227,19 +227,9 @@ export function buildWasmModule(): Uint8Array {
   localGet(22);
   push(SIMD, V128_OR);
   push(SIMD, V128_OR);
-  localTee(27); // vBlockOr
   localGet(17);
   push(SIMD, V128_OR);
   localSet(17);
-
-  localGet(2);
-  i32Const(6);
-  push(OP_I32_SHR_U);
-  localGet(27);
-  push(SIMD, I8X16_BITMASK);
-  i32Const(0);
-  push(OP_I32_NE);
-  push(OP_I32_STORE8, 0x00, ...uleb(NON_ASCII_MAP_OFFSET));
 
   // q0..q3 = c0..c3 == vQuote
   localGet(19);
@@ -302,47 +292,76 @@ export function buildWasmModule(): Uint8Array {
   i64Const(48);
   push(OP_I64_SHL, OP_I64_OR, OP_I64_OR);
 
+  const emitTapeAt = (ptrLocal: number, byteOffset: number) => {
+    localGet(12);
+    push(OP_I64_CTZ, OP_I32_WRAP_I64);
+    localGet(2);
+    push(OP_I32_ADD);
+    localTee(7); // pos = i + bit
+
+    // b = load8_u(INPUT_OFFSET + pos)
+    push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+    localSet(11);
+
+    // store((pos << 2) | kind)
+    localGet(ptrLocal);
+    localGet(7);
+    i32Const(2);
+    push(OP_I32_SHL);
+    emitKind();
+    push(OP_I32_OR);
+    push(OP_I32_STORE, 0x02, ...uleb(byteOffset));
+
+    // m64 &= (m64 - 1)
+    localGet(12);
+    localGet(12);
+    i64Const(1);
+    push(OP_I64_SUB, OP_I64_AND);
+    localSet(12);
+  };
+
+  // Extract 8 events branchlessly per block (covering normal CSV/TSV 64B blocks
+  // without branch-predictor misses on variable loop exit), then drain any >8 tail.
   localTee(12); // m64
   i64Const(0);
   push(OP_I64_NE);
   push(OP_IF, VOID);
-  push(OP_LOOP, VOID);
 
   localGet(12);
-  push(OP_I64_CTZ, OP_I32_WRAP_I64);
-  localGet(2);
+  push(OP_I64_POPCNT, OP_I32_WRAP_I64);
+  localSet(5); // cnt = popcnt(m64)
+
+  for (let u = 0; u < 8; u++) {
+    emitTapeAt(3, u * 4);
+  }
+
+  localGet(12);
+  i64Const(0);
+  push(OP_I64_NE);
+  push(OP_IF, VOID);
+  localGet(3);
+  i32Const(32);
   push(OP_I32_ADD);
-  localTee(7); // pos = i + bit
-
-  // b = load8_u(INPUT_OFFSET + pos)
-  push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
-  localSet(11);
-
-  // store((pos << 2) | kind)
-  localGet(3);
-  localGet(7);
-  i32Const(2);
-  push(OP_I32_SHL);
-  emitKind();
-  push(OP_I32_OR);
-  push(OP_I32_STORE, 0x02, 0x00);
-
-  // outPtr += 4
-  localGet(3);
+  localSet(6); // p = outPtr + 32
+  push(OP_LOOP, VOID);
+  emitTapeAt(6, 0);
+  localGet(6);
   i32Const(4);
   push(OP_I32_ADD);
-  localSet(3);
-
-  // m64 &= (m64 - 1)
+  localSet(6);
   localGet(12);
-  localGet(12);
-  i64Const(1);
-  push(OP_I64_SUB, OP_I64_AND);
-  localTee(12);
   i64Const(0);
   push(OP_I64_NE, OP_BR_IF, 0);
+  push(OP_END); // end tail >8 loop
+  push(OP_END); // end if >8
 
-  push(OP_END); // end inner loop
+  // outPtr += cnt << 2
+  localGet(3);
+  localGet(5);
+  i32Const(2);
+  push(OP_I32_SHL, OP_I32_ADD);
+  localSet(3);
+
   push(OP_END); // end if m64 != 0
 
   // i += 64
@@ -556,12 +575,56 @@ export function buildWasmModule(): Uint8Array {
   push(OP_END);
 
   // Store hasNonAscii at offset 0: bitmask(vAccOr) | scalarNonAscii
-  i32Const(0);
   localGet(17);
   push(SIMD, I8X16_BITMASK);
   localGet(10);
   push(OP_I32_OR);
+  localSet(5); // hasNonAscii
+
+  i32Const(0);
+  localGet(5);
   push(OP_I32_STORE, 0x02, 0x00);
+
+  // Populate nonAsciiMap[0 .. (len >>> 6) - 1] only on chunks that actually contain non-ASCII bytes
+  localGet(5);
+  push(OP_IF, VOID);
+  i32Const(0);
+  localSet(2);
+  localGet(0);
+  i32Const(-64);
+  push(OP_I32_AND);
+  localSet(4);
+  push(OP_BLOCK, VOID);
+  push(OP_LOOP, VOID);
+  localGet(2);
+  localGet(4);
+  push(OP_I32_GE_U, OP_BR_IF, 1);
+  localGet(2);
+  i32Const(6);
+  push(OP_I32_SHR_U);
+  localGet(2);
+  push(SIMD, V128_LOAD, 0x00, ...uleb(INPUT_OFFSET));
+  localGet(2);
+  push(SIMD, V128_LOAD, 0x00, ...uleb(INPUT_OFFSET + 16));
+  push(SIMD, V128_OR);
+  localGet(2);
+  push(SIMD, V128_LOAD, 0x00, ...uleb(INPUT_OFFSET + 32));
+  localGet(2);
+  push(SIMD, V128_LOAD, 0x00, ...uleb(INPUT_OFFSET + 48));
+  push(SIMD, V128_OR);
+  push(SIMD, V128_OR);
+  push(SIMD, I8X16_BITMASK);
+  i32Const(0);
+  push(OP_I32_NE);
+  push(OP_I32_STORE8, 0x00, ...uleb(NON_ASCII_MAP_OFFSET));
+  localGet(2);
+  i32Const(64);
+  push(OP_I32_ADD);
+  localSet(2);
+  push(OP_BR, 0);
+  push(OP_END);
+  push(OP_END);
+  push(OP_END);
 
   // Store hasQuotes at offset 4: bitmask(vQuoteAcc) | scalarHasQuote
   i32Const(4);

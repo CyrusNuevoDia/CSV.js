@@ -8,6 +8,7 @@ import {
   CAST_LEAD,
   COL_BOOL,
   COL_NUM,
+  POW10_F64,
   castUnquotedBytes,
   compileParseCasts,
   inferValueKind,
@@ -22,17 +23,17 @@ import {
   createWASMProjectedRowChunkReader,
   createWASMQuotedCastChunkReader,
   createWASMQuotedRawChunkReader,
-  createWASMUnquotedCastRowReader,
+  createWASMUnquotedCastChunkReader,
   createWASMUnquotedRawChunkReader,
+  findNextQuoteEvent,
   type CompiledWASMColumnarReader,
   type CompiledWASMRowChunkReader,
   type ObjectRowBuilder,
-  type WASMUnquotedCastRowReader,
   type WASMUnquotedRawChunkReader,
 } from "./row-builder";
-import { parseString } from "./parser-string";
+import { parseString } from "./string";
 import { skipRowsBytes as skipRowsBytesJS, skipRowsString as skipRowsStringJS, type SkipState } from "./skip";
-import type { CSVCell, CSVDeserializeMap, ResolvedParseOptions } from "./types";
+import type { CSVCell, CSVDeserializeMap, ResolvedParseOptions } from "../types";
 import {
   WASM_CHUNK_SIZE,
   WASM_CROSSOVER_BYTES,
@@ -44,8 +45,37 @@ import {
 const UTF8_DECODER = new TextDecoder("utf-8");
 const ASCII_DECODER = new TextDecoder("ascii");
 const LATIN1_DECODER = new TextDecoder("latin1");
+const HAS_NODE_BUFFER = typeof Buffer !== "undefined";
+const USE_SUBSTRING = typeof (globalThis as Record<string, unknown>).Bun !== "undefined";
 const SAMPLE_ROWS = 10;
-const CALLBACK_BLOCK_SIZE = 32 * 1024;
+const CALLBACK_BLOCK_SIZE = 32640; // < 32 KiB including StringImpl header, 64B-aligned
+
+function allocBytes(size: number): Uint8Array {
+  return HAS_NODE_BUFFER ? Buffer.allocUnsafe(size) : new Uint8Array(size);
+}
+
+function copyIntoWASM(memoryU8: Uint8Array, bytes: Uint8Array, start: number, end: number): void {
+  if (HAS_NODE_BUFFER && Buffer.isBuffer(bytes)) {
+    (bytes as Buffer).copy(memoryU8, WASM_INPUT_OFFSET, start, end);
+  } else {
+    memoryU8.set(bytes.subarray(start, end), WASM_INPUT_OFFSET);
+  }
+}
+
+function decodeASCIIChunk(bytes: Uint8Array, chunkStart: number, chunkEnd: number): string {
+  if (chunkStart >= chunkEnd) return "";
+  if (HAS_NODE_BUFFER) {
+    if (Buffer.isBuffer(bytes)) {
+      return (bytes as Buffer).toString("latin1", chunkStart, chunkEnd);
+    }
+    return Buffer.from(bytes.buffer, bytes.byteOffset + chunkStart, chunkEnd - chunkStart).toString("latin1");
+  }
+  return ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+}
+
+function sliceStr(s: string, start: number, end: number): string {
+  return USE_SUBSTRING ? s.substring(start, end) : s.slice(start, end);
+}
 
 function isRangeASCII(nonAsciiMap: Uint8Array, localStart: number, localEnd: number): boolean {
   if (localStart >= localEnd) return true;
@@ -114,8 +144,11 @@ function decodeQuotedBytes(
 function recordSampledRowKinds(
   prevKinds: Int32Array | null,
   row: readonly unknown[],
-  count: number
-): Int32Array {
+  count: number,
+  sampleCount: number
+): Int32Array | null {
+  // Skip row 0 in headerless array mode so an unparsed header row never taints numeric columns.
+  if (sampleCount < 0) return prevKinds;
   let kinds = prevKinds;
   if (kinds === null || kinds.length < count) {
     const next = new Int32Array(count);
@@ -128,60 +161,79 @@ function recordSampledRowKinds(
   return kinds;
 }
 
-const POW10_FAST = [
-  1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-];
-
-function parseNumFastBytes(bytes: Uint8Array, start: number, end: number): number | undefined {
-  const len = end - start;
-  if (len <= 0) return undefined;
-  if (len <= 15) {
-    let i = start;
-    let neg = false;
-    const b0 = bytes[i]!;
-    if (b0 === 45) {
-      neg = true;
-      i++;
-      if (i >= end) return undefined;
-    } else if (b0 === 43) {
-      i++;
-      if (i >= end) return undefined;
-    }
-    let acc = 0;
-    let digits = 0;
-    for (; i < end; i++) {
-      const b = bytes[i]!;
-      const d = b - 48;
-      if (d >= 0 && d <= 9) {
-        acc = acc * 10 + d;
-        digits++;
-      } else if (b === 46) {
-        const fracDigits = end - i - 1;
-        for (let j = i + 1; j < end; j++) {
-          const fb = bytes[j]!;
-          const fd = fb - 48;
-          if (fd < 0 || fd > 9) {
-            if ((fb === 101 || fb === 69) && digits > 0) {
-              return parseNumberFromBytes(bytes, start, end);
-            }
-            return undefined;
-          }
-          acc = acc * 10 + fd;
-          digits++;
-        }
-        if (digits === 0) return undefined;
-        const v = fracDigits > 0 ? acc / POW10_FAST[fracDigits]! : acc;
-        return neg && v !== 0 ? -v : v;
-      } else if ((b === 101 || b === 69) && digits > 0) {
-        return parseNumberFromBytes(bytes, start, end);
-      } else {
-        return undefined;
-      }
-    }
-    if (digits === 0) return undefined;
-    return neg && acc !== 0 ? -acc : acc;
+function castLeadCellBytes(
+  bytes: Uint8Array,
+  chunkStr: string,
+  chunkStart: number,
+  localStart: number,
+  localEnd: number
+): unknown {
+  const absStart = chunkStart + localStart;
+  const absEnd = chunkStart + localEnd;
+  const ch = bytes[absStart]!;
+  if (ch === 116 || ch === 102) {
+    const b =
+      (ch === 116 && absEnd - absStart === 4) || (ch === 102 && absEnd - absStart === 5)
+        ? parseBooleanFromBytes(bytes, absStart, absEnd)
+        : undefined;
+    return b !== undefined ? b : sliceStr(chunkStr, localStart, localEnd);
   }
-  return parseNumberFromBytes(bytes, start, end);
+  const last = bytes[absEnd - 1]!;
+  if ((last < 48 || last > 57) && last !== 46) {
+    return sliceStr(chunkStr, localStart, localEnd);
+  }
+  const num = parseNumberFromBytes(bytes, absStart, absEnd);
+  return num !== undefined ? num : sliceStr(chunkStr, localStart, localEnd);
+}
+
+function castLeadCellBytesUTF8(
+  bytes: Uint8Array,
+  chunkStr: string,
+  chunkStart: number,
+  localStart: number,
+  localEnd: number,
+  nonAsciiMap?: Uint8Array,
+  decodeField?: (b: Uint8Array, start: number, end: number) => string
+): unknown {
+  const absStart = chunkStart + localStart;
+  const absEnd = chunkStart + localEnd;
+  const ch = bytes[absStart]!;
+  if (ch === 116 || ch === 102) {
+    const b =
+      (ch === 116 && absEnd - absStart === 4) || (ch === 102 && absEnd - absStart === 5)
+        ? parseBooleanFromBytes(bytes, absStart, absEnd)
+        : undefined;
+    if (b !== undefined) return b;
+  } else {
+    const last = bytes[absEnd - 1]!;
+    if ((last >= 48 && last <= 57) || last === 46) {
+      const num = parseNumberFromBytes(bytes, absStart, absEnd);
+      if (num !== undefined) return num;
+    }
+  }
+  return localEnd - localStart <= 64 &&
+    nonAsciiMap !== undefined &&
+    (nonAsciiMap[localStart >>> 6]! | nonAsciiMap[(localEnd - 1) >>> 6]!) === 0
+    ? sliceStr(chunkStr, localStart, localEnd)
+    : decodeField!(bytes, absStart, absEnd);
+}
+
+function growF64Column(fc: (Float64Array | null)[], j: number, need: number): Float64Array {
+  const old = fc[j]!;
+  let nc = old.length || 1024;
+  while (nc < need) nc *= 2;
+  const g = new Float64Array(nc);
+  g.set(old);
+  fc[j] = g;
+  return g;
+}
+
+function growArrColumn(ac: (unknown[] | null)[], j: number, need: number): unknown[] {
+  const arr = ac[j]!;
+  let nc = arr.length || 1024;
+  while (nc < need) nc *= 2;
+  arr.length = nc;
+  return arr;
 }
 
 function tryCastBytesByKind(
@@ -191,21 +243,22 @@ function tryCastBytesByKind(
   colKind: number
 ): number | boolean | undefined {
   if (colKind === COL_NUM) {
-    const num = parseNumFastBytes(bytes, start, end);
+    const num = parseNumberFromBytes(bytes, start, end);
     if (num !== undefined) return num;
     return parseBooleanFromBytes(bytes, start, end);
   }
   if (colKind === COL_BOOL) {
     const b = parseBooleanFromBytes(bytes, start, end);
     if (b !== undefined) return b;
-    return parseNumFastBytes(bytes, start, end);
+    return parseNumberFromBytes(bytes, start, end);
   }
-  const first = bytes[start]!;
-  if (first < 128) {
-    const lead = CAST_LEAD[first]!;
-    if (lead === 1) return parseNumFastBytes(bytes, start, end);
-    if (lead === 2) return parseBooleanFromBytes(bytes, start, end);
+  const lead = CAST_LEAD[bytes[start]!]!;
+  if (lead === 1) {
+    const last = bytes[end - 1]!;
+    if ((last < 48 || last > 57) && last !== 46) return undefined;
+    return parseNumberFromBytes(bytes, start, end);
   }
+  if (lead === 2) return parseBooleanFromBytes(bytes, start, end);
   return undefined;
 }
 
@@ -228,12 +281,15 @@ interface WASMParseState {
   wasmQuotedRawCompiled: boolean;
   wasmQuotedCastReader: CompiledWASMRowChunkReader | null;
   wasmQuotedCastCompiled: boolean;
+  wasmUtf8RawReader: WASMUnquotedRawChunkReader | null;
+  wasmUtf8RawCompiled: boolean;
+  wasmUtf8CastReader: CompiledWASMRowChunkReader | null;
+  wasmUtf8CastCompiled: boolean;
   wasmProjRowReader: CompiledWASMRowChunkReader | null;
   wasmProjRowReaderQuoted: CompiledWASMRowChunkReader | null;
   wasmProjRowCompiled: boolean;
-  wasmCastReader: WASMUnquotedCastRowReader | null;
+  wasmCastReader: CompiledWASMRowChunkReader | null;
   wasmCastReaderCompiled: boolean;
-  wasmCastNeedsStr: boolean;
   batchCursor: number[] | Int32Array;
   headerLen: number;
   scratchValues: unknown[] | null;
@@ -259,6 +315,24 @@ interface WASMParseState {
   wasmColReaderVersion: number;
 }
 
+function applyWASMHeaderRow(st: WASMParseState, headers: string[]): unknown[] {
+  st.headers = headers;
+  st.headerLen = headers.length;
+  st.rowBuilder = createObjectRowBuilder(headers);
+  st.wasmRawReader = createWASMUnquotedRawChunkReader(headers, st.out !== null);
+  const scratch = new Array<unknown>(st.headerLen);
+  st.scratchValues = scratch;
+  st.needHeader = false;
+  return scratch;
+}
+
+function applyWASMQuotedRawHeaderRow(st: WASMParseState, headers: string[]): unknown[] {
+  const scratch = applyWASMHeaderRow(st, headers);
+  st.wasmQuotedRawCompiled = true;
+  st.wasmQuotedRawReader = createWASMQuotedRawChunkReader(st.headers!, st.out !== null);
+  return scratch;
+}
+
 function parseChunkUnquotedRawASCII(
   st: WASMParseState,
   chunkStart: number,
@@ -266,7 +340,7 @@ function parseChunkUnquotedRawASCII(
   eventCount: number
 ): void {
   const { bytes, totalLen, tapeU32, out, callback } = st;
-  const chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+  const chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
 
   let rowBuilder = st.rowBuilder;
   let wasmRawReader = st.wasmRawReader;
@@ -313,7 +387,7 @@ function parseChunkUnquotedRawASCII(
         localCellStart >= 0
           ? localCellStart === localPos
             ? ""
-            : chunkStr.slice(localCellStart, localPos)
+            : sliceStr(chunkStr, localCellStart, localPos)
           : decodeUTF8(bytes, chunkStart + localCellStart, absPos);
       localCellStart = localPos + 1;
     } else {
@@ -330,20 +404,14 @@ function parseChunkUnquotedRawASCII(
         localCellStart >= 0
           ? localCellStart === localPos
             ? ""
-            : chunkStr.slice(localCellStart, localPos)
+            : sliceStr(chunkStr, localCellStart, localPos)
           : decodeUTF8(bytes, chunkStart + localCellStart, absPos);
 
       if (needHeader) {
-        const hdrs = activeRow as string[];
-        st.headers = hdrs;
-        headerLen = hdrs.length;
-        rowBuilder = createObjectRowBuilder(hdrs);
-        wasmRawReader = createWASMUnquotedRawChunkReader(hdrs);
-        st.headerLen = headerLen;
-        st.rowBuilder = rowBuilder;
-        st.wasmRawReader = wasmRawReader;
-        st.scratchValues = new Array(headerLen);
-        activeRow = st.scratchValues;
+        activeRow = applyWASMHeaderRow(st, activeRow as string[]);
+        headerLen = st.headerLen;
+        rowBuilder = st.rowBuilder;
+        wasmRawReader = st.wasmRawReader;
         needHeader = false;
       } else if (rowBuilder !== null) {
         while (col < headerLen) activeRow[col++] = undefined;
@@ -377,9 +445,12 @@ function parseChunkUnquotedCastASCII(
   chunkEnd: number,
   eventCount: number
 ): void {
-  const { bytes, totalLen, tapeU32, out, callback, rowBuilder, headerLen } = st;
+  const { bytes, totalLen, tapeU32, out, callback } = st;
   let chunkStr: string | null = null;
 
+  let needHeader = st.needHeader;
+  let rowBuilder = st.rowBuilder;
+  let headerLen = st.headerLen;
   let expectedCols = st.expectedCols;
   let activeRow = st.activeRow;
   let col = st.col;
@@ -390,7 +461,7 @@ function parseChunkUnquotedCastASCII(
   let localCellStart = st.cellStart - chunkStart;
   let k = 0;
 
-  // Sampling phase: first 10 data rows only
+  // Sampling phase: header row (if needed) + first 10 data rows
   for (; k < eventCount && sampleCount < SAMPLE_ROWS; k++) {
     const ev = tapeU32[k]!;
     const localPos = ev >>> 2;
@@ -414,24 +485,34 @@ function parseChunkUnquotedCastASCII(
 
     let val: unknown;
     if (localCellStart < 0) {
-      val = castUnquotedBytes(bytes, chunkStart + localCellStart, absPos, decodeUTF8);
+      val = needHeader
+        ? decodeUTF8(bytes, chunkStart + localCellStart, absPos)
+        : castUnquotedBytes(bytes, chunkStart + localCellStart, absPos, decodeUTF8);
     } else if (localCellStart >= localPos) {
       val = "";
     } else {
-      const casted = tryCastBytesByKind(bytes, chunkStart + localCellStart, absPos, 0);
+      const casted = needHeader ? undefined : tryCastBytesByKind(bytes, chunkStart + localCellStart, absPos, 0);
       if (casted !== undefined) {
         val = casted;
       } else {
-        if (chunkStr === null) chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
-        val = chunkStr.slice(localCellStart, localPos);
+        if (chunkStr === null) chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
+        val = sliceStr(chunkStr, localCellStart, localPos);
       }
     }
     activeRow[col++] = val;
     localCellStart = nextLocal;
 
     if (kind !== 0) {
+      if (needHeader) {
+        activeRow = applyWASMHeaderRow(st, activeRow as string[]);
+        rowBuilder = st.rowBuilder;
+        headerLen = st.headerLen;
+        needHeader = false;
+        col = 0;
+        continue;
+      }
       const limit = rowBuilder !== null && col > headerLen ? headerLen : col;
-      colKinds = recordSampledRowKinds(colKinds, activeRow, limit);
+      colKinds = recordSampledRowKinds(colKinds, activeRow, limit, sampleCount);
       sampleCount++;
       if (rowBuilder !== null) {
         while (col < headerLen) activeRow[col++] = undefined;
@@ -454,22 +535,13 @@ function parseChunkUnquotedCastASCII(
     const kinds = colKinds!;
     const kLen = kinds.length;
     const rowWidth = headerLen || expectedCols;
-    if (!st.wasmCastReaderCompiled && (st.headers !== null || callback)) {
-      st.wasmCastReader = createWASMUnquotedCastRowReader(st.headers ?? rowWidth, kinds);
+    if (!st.wasmCastReaderCompiled && rowWidth > 0) {
+      st.wasmCastReader = createWASMUnquotedCastChunkReader(st.headers ?? rowWidth, kinds, out !== null);
       st.wasmCastReaderCompiled = true;
-      let needsStr = false;
-      for (let ci = 0; ci < rowWidth; ci++) {
-        const ck = ci < kLen ? kinds[ci]! : 0;
-        if (ck !== COL_NUM && ck !== COL_BOOL) {
-          needsStr = true;
-          break;
-        }
-      }
-      st.wasmCastNeedsStr = needsStr;
     }
     const wasmCastReader = st.wasmCastReader;
-    if (wasmCastReader !== null && st.wasmCastNeedsStr && chunkStr === null) {
-      chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+    if (wasmCastReader !== null && wasmCastReader.needsStr && chunkStr === null) {
+      chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
     }
 
     for (; k < eventCount; k++) {
@@ -486,31 +558,32 @@ function parseChunkUnquotedCastASCII(
         localCellStart >= 0 &&
         k + rowWidth <= eventCount
       ) {
-        const row = wasmCastReader(
+        const cur = st.batchCursor;
+        cur[0] = k;
+        cur[1] = localCellStart;
+        cur[2] = rowIndex;
+        cur[3] = -1;
+        wasmCastReader.fn(
           chunkStr,
           bytes,
           chunkStart,
+          totalLen,
           tapeU32,
-          k,
-          localCellStart,
-          parseNumFastBytes,
+          eventCount,
+          cur,
+          out,
+          callback,
+          parseNumberFromBytes,
           parseBooleanFromBytes,
-          CAST_LEAD
+          CAST_LEAD,
+          POW10_F64,
+          castLeadCellBytes
         );
-        if (row !== null) {
-          const eLast = tapeU32[k + rowWidth - 1]!;
-          const lastLocal = eLast >>> 2;
-          const lastKind = eLast & 3;
-          const lastAbs = chunkStart + lastLocal;
-          let nextLocal = lastLocal + 1;
-          if (lastKind === 2 && lastAbs + 1 < totalLen && bytes[lastAbs + 1] === 10) {
-            skipPos = lastAbs + 1;
-            nextLocal = lastLocal + 2;
-          }
-          if (out !== null) out.push(row);
-          else callback!(row, rowIndex++);
-          k += rowWidth - 1;
-          localCellStart = nextLocal;
+        if (cur[0]! > k) {
+          k = cur[0]! - 1;
+          localCellStart = cur[1]!;
+          rowIndex = cur[2]!;
+          if (cur[3]! !== -1) skipPos = cur[3]!;
           continue;
         }
       }
@@ -536,15 +609,15 @@ function parseChunkUnquotedCastASCII(
         const absStart = chunkStart + localCellStart;
         const ck = col < kLen ? kinds[col]! : 0;
         if (ck === COL_NUM) {
-          const num = parseNumFastBytes(bytes, absStart, absPos);
+          const num = parseNumberFromBytes(bytes, absStart, absPos);
           if (num !== undefined) {
             val = num;
           } else {
             const b = parseBooleanFromBytes(bytes, absStart, absPos);
             if (b !== undefined) val = b;
             else {
-              if (chunkStr === null) chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
-              val = chunkStr.slice(localCellStart, localPos);
+              if (chunkStr === null) chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
+              val = sliceStr(chunkStr, localCellStart, localPos);
             }
           }
         } else {
@@ -552,8 +625,8 @@ function parseChunkUnquotedCastASCII(
           if (casted !== undefined) {
             val = casted;
           } else {
-            if (chunkStr === null) chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
-            val = chunkStr.slice(localCellStart, localPos);
+            if (chunkStr === null) chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
+            val = sliceStr(chunkStr, localCellStart, localPos);
           }
         }
       }
@@ -581,6 +654,7 @@ function parseChunkUnquotedCastASCII(
     }
   }
 
+  st.needHeader = needHeader;
   st.expectedCols = expectedCols;
   st.activeRow = activeRow;
   st.col = col;
@@ -597,13 +671,16 @@ function parseChunkQuotedRawASCII(
   chunkEnd: number,
   eventCount: number
 ): void {
-  const { bytes, totalLen, tapeU32, out, callback, rowBuilder, headerLen } = st;
+  const { bytes, totalLen, tapeU32, out, callback } = st;
+  let needHeader = st.needHeader;
+  let rowBuilder = st.rowBuilder;
+  let headerLen = st.headerLen;
   if (!st.wasmQuotedRawCompiled && st.headers !== null) {
     st.wasmQuotedRawCompiled = true;
-    st.wasmQuotedRawReader = createWASMQuotedRawChunkReader(st.headers);
+    st.wasmQuotedRawReader = createWASMQuotedRawChunkReader(st.headers, out !== null);
   }
-  const quotedRawReader = st.wasmQuotedRawReader ?? st.wasmRawReader;
-  const chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+  let quotedRawReader = st.wasmQuotedRawReader ?? st.wasmRawReader;
+  const chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
 
   let expectedCols = st.expectedCols;
   let activeRow = st.activeRow;
@@ -617,6 +694,7 @@ function parseChunkQuotedRawASCII(
   let tailStart = st.tailStart;
   let hasEscaped = st.hasEscaped;
   let skipPos = st.skipPos;
+  let colRowStart = st.cellStart;
 
   for (let k = 0; k < eventCount; k++) {
     const ev = tapeU32[k]!;
@@ -626,18 +704,19 @@ function parseChunkQuotedRawASCII(
       continue;
     }
     if (
+      !needHeader &&
       quotedRawReader !== null &&
       state === STATE_CELL_START &&
       col === 0 &&
       cellStart >= chunkStart &&
-      k + headerLen <= eventCount
+      k + (headerLen || expectedCols) <= eventCount
     ) {
       const cur = st.batchCursor;
       cur[0] = k;
       cur[1] = cellStart - chunkStart;
       cur[2] = rowIndex;
       cur[3] = -1;
-      quotedRawReader(chunkStr, bytes, chunkStart, totalLen, tapeU32, eventCount, cur, out, callback);
+      quotedRawReader(chunkStr, bytes, chunkStart, totalLen, tapeU32, eventCount, cur, out, callback, findNextQuoteEvent);
       if (cur[0]! > k) {
         k = cur[0]! - 1;
         cellStart = chunkStart + cur[1]!;
@@ -658,11 +737,17 @@ function parseChunkQuotedRawASCII(
             const kind2 = ev2 & 3;
             if ((ev1 & 3) === 3 && kind2 <= 1 && (ev2 >>> 2) === local1 + 1) {
               const local0 = ev >>> 2;
-              activeRow[col++] = local0 + 1 === local1 ? "" : chunkStr.slice(local0 + 1, local1);
+              activeRow[col++] = local0 + 1 === local1 ? "" : sliceStr(chunkStr, local0 + 1, local1);
               cellStart = chunkStart + local1 + 2;
               k += 2;
               if (kind2 === 0) continue;
-              if (rowBuilder !== null) {
+              if (needHeader) {
+                activeRow = applyWASMQuotedRawHeaderRow(st, activeRow as string[]);
+                rowBuilder = st.rowBuilder;
+                headerLen = st.headerLen;
+                quotedRawReader = st.wasmQuotedRawReader;
+                needHeader = false;
+              } else if (rowBuilder !== null) {
                 while (col < headerLen) activeRow[col++] = undefined;
                 const obj = rowBuilder(activeRow);
                 if (out !== null) out.push(obj);
@@ -701,12 +786,18 @@ function parseChunkQuotedRawASCII(
         cellStart >= absPos
           ? ""
           : cellStart >= chunkStart
-            ? chunkStr.slice(cellStart - chunkStart, absPos - chunkStart)
+            ? sliceStr(chunkStr, cellStart - chunkStart, absPos - chunkStart)
             : decodeUTF8(bytes, cellStart, absPos);
       cellStart = nextCellStart;
       if (kind === 0) continue;
 
-      if (rowBuilder !== null) {
+      if (needHeader) {
+        activeRow = applyWASMQuotedRawHeaderRow(st, activeRow as string[]);
+        rowBuilder = st.rowBuilder;
+        headerLen = st.headerLen;
+        quotedRawReader = st.wasmQuotedRawReader;
+        needHeader = false;
+      } else if (rowBuilder !== null) {
         while (col < headerLen) activeRow[col++] = undefined;
         const obj = rowBuilder(activeRow);
         if (out !== null) out.push(obj);
@@ -748,10 +839,10 @@ function parseChunkQuotedRawASCII(
     if (contentStart === contentEnd && tailStart >= absPos) {
       str = "";
     } else if (contentStart >= chunkStart) {
-      const raw = chunkStr.slice(contentStart - chunkStart, contentEnd - chunkStart);
+      const raw = sliceStr(chunkStr, contentStart - chunkStart, contentEnd - chunkStart);
       str = hasEscaped ? raw.replace(/""/g, '"') : raw;
       if (tailStart < absPos) {
-        str += chunkStr.slice(tailStart - chunkStart, absPos - chunkStart);
+        str += sliceStr(chunkStr, tailStart - chunkStart, absPos - chunkStart);
       }
     } else {
       str = decodeQuotedBytes(bytes, contentStart, contentEnd, hasEscaped, decodeUTF8);
@@ -765,7 +856,13 @@ function parseChunkQuotedRawASCII(
     cellStart = nextCellStart;
     if (kind === 0) continue;
 
-    if (rowBuilder !== null) {
+    if (needHeader) {
+      activeRow = applyWASMQuotedRawHeaderRow(st, activeRow as string[]);
+      rowBuilder = st.rowBuilder;
+      headerLen = st.headerLen;
+      quotedRawReader = st.wasmQuotedRawReader;
+      needHeader = false;
+    } else if (rowBuilder !== null) {
       while (col < headerLen) activeRow[col++] = undefined;
       const obj = rowBuilder(activeRow);
       if (out !== null) out.push(obj);
@@ -780,6 +877,7 @@ function parseChunkQuotedRawASCII(
     col = 0;
   }
 
+  st.needHeader = needHeader;
   st.expectedCols = expectedCols;
   st.activeRow = activeRow;
   st.col = col;
@@ -799,9 +897,12 @@ function parseChunkQuotedCastASCII(
   chunkEnd: number,
   eventCount: number
 ): void {
-  const { bytes, totalLen, tapeU32, out, callback, rowBuilder, headerLen } = st;
+  const { bytes, totalLen, tapeU32, out, callback } = st;
   let chunkStr: string | null = null;
 
+  let needHeader = st.needHeader;
+  let rowBuilder = st.rowBuilder;
+  let headerLen = st.headerLen;
   let expectedCols = st.expectedCols;
   let activeRow = st.activeRow;
   let col = st.col;
@@ -816,6 +917,7 @@ function parseChunkQuotedCastASCII(
   let tailStart = st.tailStart;
   let hasEscaped = st.hasEscaped;
   let skipPos = st.skipPos;
+  let colRowStart = st.cellStart;
 
   for (let k = 0; k < eventCount; k++) {
     const ev = tapeU32[k]!;
@@ -825,11 +927,12 @@ function parseChunkQuotedCastASCII(
       continue;
     }
     if (
+      !needHeader &&
       state === STATE_CELL_START &&
       col === 0 &&
       cellStart >= chunkStart &&
       sampleCount >= SAMPLE_ROWS &&
-      (rowBuilder !== null || callback) &&
+      (headerLen || expectedCols) > 0 &&
       k + (headerLen || expectedCols) <= eventCount
     ) {
       if (!st.wasmQuotedCastCompiled && colKinds !== null) {
@@ -839,7 +942,7 @@ function parseChunkQuotedCastASCII(
       const qCast = st.wasmQuotedCastReader;
       if (qCast !== null) {
         if (qCast.needsStr && chunkStr === null) {
-          chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+          chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
         }
         const cur = st.batchCursor;
         cur[0] = k;
@@ -856,9 +959,12 @@ function parseChunkQuotedCastASCII(
           cur,
           out,
           callback,
-          parseNumFastBytes,
+          parseNumberFromBytes,
           parseBooleanFromBytes,
-          CAST_LEAD
+          CAST_LEAD,
+          POW10_F64,
+          castLeadCellBytes,
+          findNextQuoteEvent
         );
         if (cur[0]! > k) {
           k = cur[0]! - 1;
@@ -885,16 +991,24 @@ function parseChunkQuotedCastASCII(
               if (local0 + 1 === local1) {
                 qVal = "";
               } else {
-                if (chunkStr === null) chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
-                qVal = chunkStr.slice(local0 + 1, local1);
+                if (chunkStr === null) chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
+                qVal = sliceStr(chunkStr, local0 + 1, local1);
               }
               activeRow[col++] = qVal;
               cellStart = chunkStart + local1 + 2;
               k += 2;
               if (kind2 === 0) continue;
+              if (needHeader) {
+                activeRow = applyWASMHeaderRow(st, activeRow as string[]);
+                rowBuilder = st.rowBuilder;
+                headerLen = st.headerLen;
+                needHeader = false;
+                col = 0;
+                continue;
+              }
               if (sampleCount < SAMPLE_ROWS) {
                 const limit = rowBuilder !== null && col > headerLen ? headerLen : col;
-                colKinds = recordSampledRowKinds(colKinds, activeRow, limit);
+                colKinds = recordSampledRowKinds(colKinds, activeRow, limit, sampleCount);
                 sampleCount++;
               }
               if (rowBuilder !== null) {
@@ -935,21 +1049,28 @@ function parseChunkQuotedCastASCII(
       let val: unknown;
       if (cellStart >= absPos) {
         val = "";
+      } else if (needHeader) {
+        if (cellStart >= chunkStart) {
+          if (chunkStr === null) chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
+          val = sliceStr(chunkStr, cellStart - chunkStart, absPos - chunkStart);
+        } else {
+          val = decodeUTF8(bytes, cellStart, absPos);
+        }
       } else {
         const ck =
           sampleCount >= SAMPLE_ROWS && colKinds !== null && col < colKinds.length
             ? colKinds[col]!
             : 0;
         if (ck === COL_NUM) {
-          const num = parseNumFastBytes(bytes, cellStart, absPos);
+          const num = parseNumberFromBytes(bytes, cellStart, absPos);
           if (num !== undefined) {
             val = num;
           } else {
             const b = parseBooleanFromBytes(bytes, cellStart, absPos);
             if (b !== undefined) val = b;
             else if (cellStart >= chunkStart) {
-              if (chunkStr === null) chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
-              val = chunkStr.slice(cellStart - chunkStart, absPos - chunkStart);
+              if (chunkStr === null) chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
+              val = sliceStr(chunkStr, cellStart - chunkStart, absPos - chunkStart);
             } else {
               val = decodeUTF8(bytes, cellStart, absPos);
             }
@@ -959,8 +1080,8 @@ function parseChunkQuotedCastASCII(
           if (casted !== undefined) {
             val = casted;
           } else if (cellStart >= chunkStart) {
-            if (chunkStr === null) chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
-            val = chunkStr.slice(cellStart - chunkStart, absPos - chunkStart);
+            if (chunkStr === null) chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
+            val = sliceStr(chunkStr, cellStart - chunkStart, absPos - chunkStart);
           } else {
             val = decodeUTF8(bytes, cellStart, absPos);
           }
@@ -971,9 +1092,17 @@ function parseChunkQuotedCastASCII(
       cellStart = nextCellStart;
       if (kind === 0) continue;
 
+      if (needHeader) {
+        activeRow = applyWASMHeaderRow(st, activeRow as string[]);
+        rowBuilder = st.rowBuilder;
+        headerLen = st.headerLen;
+        needHeader = false;
+        col = 0;
+        continue;
+      }
       if (sampleCount < SAMPLE_ROWS) {
         const limit = rowBuilder !== null && col > headerLen ? headerLen : col;
-        colKinds = recordSampledRowKinds(colKinds, activeRow, limit);
+        colKinds = recordSampledRowKinds(colKinds, activeRow, limit, sampleCount);
         sampleCount++;
       }
       if (rowBuilder !== null) {
@@ -1021,11 +1150,11 @@ function parseChunkQuotedCastASCII(
     if (contentStart === contentEnd && tailStart >= absPos) {
       str = "";
     } else if (contentStart >= chunkStart) {
-      if (chunkStr === null) chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
-      const raw = chunkStr.slice(contentStart - chunkStart, contentEnd - chunkStart);
+      if (chunkStr === null) chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
+      const raw = sliceStr(chunkStr, contentStart - chunkStart, contentEnd - chunkStart);
       str = hasEscaped ? raw.replace(/""/g, '"') : raw;
       if (tailStart < absPos) {
-        str += chunkStr.slice(tailStart - chunkStart, absPos - chunkStart);
+        str += sliceStr(chunkStr, tailStart - chunkStart, absPos - chunkStart);
       }
     } else {
       str = decodeQuotedBytes(bytes, contentStart, contentEnd, hasEscaped, decodeUTF8);
@@ -1039,9 +1168,17 @@ function parseChunkQuotedCastASCII(
     cellStart = nextCellStart;
 
     if (kind !== 0) {
+      if (needHeader) {
+        activeRow = applyWASMHeaderRow(st, activeRow as string[]);
+        rowBuilder = st.rowBuilder;
+        headerLen = st.headerLen;
+        needHeader = false;
+        col = 0;
+        continue;
+      }
       if (sampleCount < SAMPLE_ROWS) {
         const limit = rowBuilder !== null && col > headerLen ? headerLen : col;
-        colKinds = recordSampledRowKinds(colKinds, activeRow, limit);
+        colKinds = recordSampledRowKinds(colKinds, activeRow, limit, sampleCount);
         sampleCount++;
       }
       if (rowBuilder !== null) {
@@ -1060,6 +1197,7 @@ function parseChunkQuotedCastASCII(
     }
   }
 
+  st.needHeader = needHeader;
   st.expectedCols = expectedCols;
   st.activeRow = activeRow;
   st.col = col;
@@ -1081,9 +1219,10 @@ function decodeChunkStr(
   chunkEnd: number,
   chunkNonAscii: boolean
 ): string {
-  return chunkNonAscii
-    ? LATIN1_DECODER.decode(bytes.subarray(chunkStart, chunkEnd))
-    : ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+  if (HAS_NODE_BUFFER || !chunkNonAscii) {
+    return decodeASCIIChunk(bytes, chunkStart, chunkEnd);
+  }
+  return LATIN1_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
 }
 
 function parseChunkGeneral(
@@ -1096,10 +1235,9 @@ function parseChunkGeneral(
   compiledCasts: CompiledParseCastFn[] | null
 ): void {
   const { bytes, totalLen, tapeU32, nonAsciiMap, out, callback } = st;
-  const decodeField = st.callback && chunkNonAscii && chunkEnd - chunkStart >= WASM_CROSSOVER_BYTES &&
-    typeof Buffer !== "undefined" && Buffer.isBuffer(bytes) ? decodeBufferUTF8 : decodeUTF8;
+  const decodeField =
+    chunkNonAscii && HAS_NODE_BUFFER && Buffer.isBuffer(bytes) ? decodeBufferUTF8 : decodeUTF8;
   let chunkStr: string | null = null;
-  const rawFields = callback !== undefined && !castBool && compiledCasts === null;
 
   let needHeader = st.needHeader;
   let rowBuilder = st.rowBuilder;
@@ -1118,6 +1256,7 @@ function parseChunkGeneral(
   let tailStart = st.tailStart;
   let hasEscaped = st.hasEscaped;
   let skipPos = st.skipPos;
+  let colRowStart = st.cellStart;
 
   for (let k = 0; k < eventCount; k++) {
     const ev = tapeU32[k]!;
@@ -1125,6 +1264,93 @@ function parseChunkGeneral(
     if (absPos === skipPos) {
       skipPos = -1;
       continue;
+    }
+    if (
+      chunkNonAscii &&
+      !needHeader &&
+      compiledCasts === null &&
+      state === STATE_CELL_START &&
+      col === 0 &&
+      cellStart >= chunkStart &&
+      (headerLen || expectedCols) > 0 &&
+      k + (headerLen || expectedCols) <= eventCount
+    ) {
+      if (!castBool) {
+        if (!st.wasmUtf8RawCompiled) {
+          st.wasmUtf8RawCompiled = true;
+          st.wasmUtf8RawReader = createWASMQuotedRawChunkReader(st.headers ?? expectedCols, out !== null, true);
+        }
+        const uRaw = st.wasmUtf8RawReader;
+        if (uRaw !== null) {
+          if (chunkStr === null) chunkStr = decodeChunkStr(bytes, chunkStart, chunkEnd, chunkNonAscii);
+          const cur = st.batchCursor;
+          cur[0] = k;
+          cur[1] = cellStart - chunkStart;
+          cur[2] = rowIndex;
+          cur[3] = -1;
+          uRaw(
+            chunkStr,
+            bytes,
+            chunkStart,
+            totalLen,
+            tapeU32,
+            eventCount,
+            cur,
+            out,
+            callback,
+            findNextQuoteEvent,
+            nonAsciiMap,
+            decodeField
+          );
+          if (cur[0]! > k) {
+            k = cur[0]! - 1;
+            cellStart = chunkStart + cur[1]!;
+            rowIndex = cur[2]!;
+            if (cur[3]! !== -1) skipPos = cur[3]!;
+            continue;
+          }
+        }
+      } else if (sampleCount >= SAMPLE_ROWS && colKinds !== null) {
+        if (!st.wasmUtf8CastCompiled) {
+          st.wasmUtf8CastCompiled = true;
+          st.wasmUtf8CastReader = createWASMQuotedCastChunkReader(st.headers ?? expectedCols, colKinds, out !== null, true);
+        }
+        const uCast = st.wasmUtf8CastReader;
+        if (uCast !== null) {
+          if (uCast.needsStr && chunkStr === null) chunkStr = decodeChunkStr(bytes, chunkStart, chunkEnd, chunkNonAscii);
+          const cur = st.batchCursor;
+          cur[0] = k;
+          cur[1] = cellStart - chunkStart;
+          cur[2] = rowIndex;
+          cur[3] = -1;
+          uCast.fn(
+            chunkStr,
+            bytes,
+            chunkStart,
+            totalLen,
+            tapeU32,
+            eventCount,
+            cur,
+            out,
+            callback,
+            parseNumberFromBytes,
+            parseBooleanFromBytes,
+            CAST_LEAD,
+            POW10_F64,
+            castLeadCellBytesUTF8,
+            findNextQuoteEvent,
+            nonAsciiMap,
+            decodeField
+          );
+          if (cur[0]! > k) {
+            k = cur[0]! - 1;
+            cellStart = chunkStart + cur[1]!;
+            rowIndex = cur[2]!;
+            if (cur[3]! !== -1) skipPos = cur[3]!;
+            continue;
+          }
+        }
+      }
     }
     const kind = ev & 3;
 
@@ -1154,9 +1380,9 @@ function parseChunkGeneral(
             let qVal: string;
             if (local0 + 1 === local1) {
               qVal = "";
-            } else if (!chunkNonAscii || isRangeASCII(nonAsciiMap, local0 + 1, local1) || (rawFields && isShortASCIIField(bytes, chunkStart + local0 + 1, chunkStart + local1))) {
+            } else if (!chunkNonAscii || isRangeASCII(nonAsciiMap, local0 + 1, local1) || isShortASCIIField(bytes, chunkStart + local0 + 1, chunkStart + local1)) {
               if (chunkStr === null) chunkStr = decodeChunkStr(bytes, chunkStart, chunkEnd, chunkNonAscii);
-              qVal = chunkStr.slice(local0 + 1, local1);
+              qVal = sliceStr(chunkStr, local0 + 1, local1);
             } else {
               qVal = decodeField(bytes, chunkStart + local0 + 1, chunkStart + local1);
             }
@@ -1166,7 +1392,7 @@ function parseChunkGeneral(
             if (kind2 === 0) continue;
             if (castBool && sampleCount < SAMPLE_ROWS) {
               const limit = rowBuilder !== null && col > headerLen ? headerLen : col;
-              colKinds = recordSampledRowKinds(colKinds, activeRow, limit);
+              colKinds = recordSampledRowKinds(colKinds, activeRow, limit, sampleCount);
               sampleCount++;
             }
             if (rowBuilder !== null) {
@@ -1227,10 +1453,10 @@ function parseChunkGeneral(
           val = casted;
         } else if (
           cellStart >= chunkStart &&
-          (!chunkNonAscii || isRangeASCII(nonAsciiMap, cellStart - chunkStart, absPos - chunkStart))
+          (!chunkNonAscii || isRangeASCII(nonAsciiMap, cellStart - chunkStart, absPos - chunkStart) || isShortASCIIField(bytes, cellStart, absPos))
         ) {
           if (chunkStr === null) chunkStr = decodeChunkStr(bytes, chunkStart, chunkEnd, chunkNonAscii);
-          val = chunkStr.slice(cellStart - chunkStart, absPos - chunkStart);
+          val = sliceStr(chunkStr, cellStart - chunkStart, absPos - chunkStart);
         } else {
           val = decodeField(bytes, cellStart, absPos);
         }
@@ -1238,10 +1464,10 @@ function parseChunkGeneral(
         let raw: string;
         if (
           cellStart >= chunkStart &&
-          (!chunkNonAscii || isRangeASCII(nonAsciiMap, cellStart - chunkStart, absPos - chunkStart) || (rawFields && isShortASCIIField(bytes, cellStart, absPos)))
+          (!chunkNonAscii || isRangeASCII(nonAsciiMap, cellStart - chunkStart, absPos - chunkStart) || isShortASCIIField(bytes, cellStart, absPos))
         ) {
           if (chunkStr === null) chunkStr = decodeChunkStr(bytes, chunkStart, chunkEnd, chunkNonAscii);
-          raw = chunkStr.slice(cellStart - chunkStart, absPos - chunkStart);
+          raw = sliceStr(chunkStr, cellStart - chunkStart, absPos - chunkStart);
         } else {
           raw = decodeField(bytes, cellStart, absPos);
         }
@@ -1256,13 +1482,13 @@ function parseChunkGeneral(
         str = "";
       } else if (
         contentStart >= chunkStart &&
-        (!chunkNonAscii || isRangeASCII(nonAsciiMap, contentStart - chunkStart, absPos - chunkStart) || (rawFields && isShortASCIIField(bytes, contentStart, absPos)))
+        (!chunkNonAscii || isRangeASCII(nonAsciiMap, contentStart - chunkStart, absPos - chunkStart) || isShortASCIIField(bytes, contentStart, absPos))
       ) {
         if (chunkStr === null) chunkStr = decodeChunkStr(bytes, chunkStart, chunkEnd, chunkNonAscii);
-        const raw = chunkStr.slice(contentStart - chunkStart, contentEnd - chunkStart);
+        const raw = sliceStr(chunkStr, contentStart - chunkStart, contentEnd - chunkStart);
         str = hasEscaped ? raw.replace(/""/g, '"') : raw;
         if (tailStart < absPos) {
-          str += chunkStr.slice(tailStart - chunkStart, absPos - chunkStart);
+          str += sliceStr(chunkStr, tailStart - chunkStart, absPos - chunkStart);
         }
       } else {
         str = decodeQuotedBytes(bytes, contentStart, contentEnd, hasEscaped, decodeField);
@@ -1282,20 +1508,14 @@ function parseChunkGeneral(
 
     if (isEOL) {
       if (needHeader) {
-        const hdrs = activeRow as string[];
-        st.headers = hdrs;
-        headerLen = hdrs.length;
-        rowBuilder = createObjectRowBuilder(hdrs);
-        st.headerLen = headerLen;
-        st.rowBuilder = rowBuilder;
-        st.wasmRawReader = createWASMUnquotedRawChunkReader(hdrs);
-        st.scratchValues = new Array(headerLen);
-        activeRow = st.scratchValues;
+        activeRow = applyWASMHeaderRow(st, activeRow as string[]);
+        headerLen = st.headerLen;
+        rowBuilder = st.rowBuilder;
         needHeader = false;
       } else {
         if (castBool && compiledCasts === null && sampleCount < SAMPLE_ROWS) {
           const limit = rowBuilder !== null && col > headerLen ? headerLen : col;
-          colKinds = recordSampledRowKinds(colKinds, activeRow, limit);
+          colKinds = recordSampledRowKinds(colKinds, activeRow, limit, sampleCount);
           sampleCount++;
         }
         if (rowBuilder !== null) {
@@ -1342,8 +1562,8 @@ function parseChunkAnalytics(
   compiledCasts: CompiledParseCastFn[] | null
 ): void {
   const { bytes, totalLen, tapeU32, nonAsciiMap, out, callback, columnar } = st;
-  const decodeField = st.callback && chunkNonAscii && chunkEnd - chunkStart >= WASM_CROSSOVER_BYTES &&
-    typeof Buffer !== "undefined" && Buffer.isBuffer(bytes) ? decodeBufferUTF8 : decodeUTF8;
+  const decodeField =
+    chunkNonAscii && HAS_NODE_BUFFER && Buffer.isBuffer(bytes) ? decodeBufferUTF8 : decodeUTF8;
   let chunkStr: string | null = null;
 
   let needHeader = st.needHeader;
@@ -1364,6 +1584,7 @@ function parseChunkAnalytics(
   let tailStart = st.tailStart;
   let hasEscaped = st.hasEscaped;
   let skipPos = st.skipPos;
+  let colRowStart = st.cellStart;
 
   for (let k = 0; k < eventCount; k++) {
     const ev = tapeU32[k]!;
@@ -1406,7 +1627,7 @@ function parseChunkAnalytics(
         const colReader = chunkHasQuotes ? st.wasmColReaderQuoted : st.wasmColReader;
         if (colReader !== null) {
           if (colReader.needsStr && chunkStr === null) {
-            chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+            chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
           }
           const cur = st.batchCursor;
           cur[0] = k;
@@ -1423,9 +1644,14 @@ function parseChunkAnalytics(
             cur,
             columnar.arrCols,
             columnar.f64Cols,
-            parseNumFastBytes,
+            parseNumberFromBytes,
             parseBooleanFromBytes,
-            CAST_LEAD
+            CAST_LEAD,
+            POW10_F64,
+            castLeadCellBytes,
+            growF64Column,
+            growArrColumn,
+            findNextQuoteEvent
           );
           if (cur[0]! > k) {
             k = cur[0]! - 1;
@@ -1455,20 +1681,22 @@ function parseChunkAnalytics(
           st.projection.names,
           st.projection.sourceIndices,
           castBool,
-          false
+          false,
+          out !== null
         );
         st.wasmProjRowReaderQuoted = createWASMProjectedRowChunkReader(
           headerLen,
           st.projection.names,
           st.projection.sourceIndices,
           castBool,
-          true
+          true,
+          out !== null
         );
       }
       const projReader = chunkHasQuotes ? st.wasmProjRowReaderQuoted : st.wasmProjRowReader;
       if (projReader !== null) {
         if (projReader.needsStr && chunkStr === null) {
-          chunkStr = ASCII_DECODER.decode(bytes.subarray(chunkStart, chunkEnd));
+          chunkStr = decodeASCIIChunk(bytes, chunkStart, chunkEnd);
         }
         const cur = st.batchCursor;
         cur[0] = k;
@@ -1485,9 +1713,12 @@ function parseChunkAnalytics(
           cur,
           out,
           callback,
-          parseNumFastBytes,
+          parseNumberFromBytes,
           parseBooleanFromBytes,
-          CAST_LEAD
+          CAST_LEAD,
+          POW10_F64,
+          castLeadCellBytes,
+          findNextQuoteEvent
         );
         if (cur[0]! > k) {
           k = cur[0]! - 1;
@@ -1530,9 +1761,9 @@ function parseChunkAnalytics(
               let qVal: string;
               if (local0 + 1 === local1) {
                 qVal = "";
-              } else if (!chunkNonAscii || isRangeASCII(nonAsciiMap, local0 + 1, local1)) {
+              } else if (!chunkNonAscii || isRangeASCII(nonAsciiMap, local0 + 1, local1) || isShortASCIIField(bytes, chunkStart + local0 + 1, chunkStart + local1)) {
                 if (chunkStr === null) chunkStr = decodeChunkStr(bytes, chunkStart, chunkEnd, chunkNonAscii);
-                qVal = chunkStr.slice(local0 + 1, local1);
+                qVal = sliceStr(chunkStr, local0 + 1, local1);
               } else {
                 qVal = decodeField(bytes, chunkStart + local0 + 1, chunkStart + local1);
               }
@@ -1544,10 +1775,14 @@ function parseChunkAnalytics(
             if (kind2 === 0) continue;
             if (castBool && sampleCount < SAMPLE_ROWS) {
               const limit = rowBuilder !== null && col > headerLen ? headerLen : col;
-              colKinds = recordSampledRowKinds(colKinds, activeRow, limit);
+              colKinds = recordSampledRowKinds(colKinds, activeRow, limit, sampleCount);
               sampleCount++;
             }
             if (columnar !== null) {
+              if (columnar.rowCount === 0) {
+                const rowBytes = Math.max(col * 4, cellStart - colRowStart);
+                columnar.setInitialRowEstimate(Math.ceil((totalLen / rowBytes) * 1.15));
+              }
               columnar.pushRow(activeRow, col);
             } else if (rowBuilder !== null) {
               while (col < headerLen) activeRow[col++] = undefined;
@@ -1611,10 +1846,10 @@ function parseChunkAnalytics(
             val = casted;
           } else if (
             cellStart >= chunkStart &&
-            (!chunkNonAscii || isRangeASCII(nonAsciiMap, cellStart - chunkStart, absPos - chunkStart))
+            (!chunkNonAscii || isRangeASCII(nonAsciiMap, cellStart - chunkStart, absPos - chunkStart) || isShortASCIIField(bytes, cellStart, absPos))
           ) {
             if (chunkStr === null) chunkStr = decodeChunkStr(bytes, chunkStart, chunkEnd, chunkNonAscii);
-            val = chunkStr.slice(cellStart - chunkStart, absPos - chunkStart);
+            val = sliceStr(chunkStr, cellStart - chunkStart, absPos - chunkStart);
           } else {
             val = decodeField(bytes, cellStart, absPos);
           }
@@ -1622,10 +1857,10 @@ function parseChunkAnalytics(
           let raw: string;
           if (
             cellStart >= chunkStart &&
-            (!chunkNonAscii || isRangeASCII(nonAsciiMap, cellStart - chunkStart, absPos - chunkStart))
+            (!chunkNonAscii || isRangeASCII(nonAsciiMap, cellStart - chunkStart, absPos - chunkStart) || isShortASCIIField(bytes, cellStart, absPos))
           ) {
             if (chunkStr === null) chunkStr = decodeChunkStr(bytes, chunkStart, chunkEnd, chunkNonAscii);
-            raw = chunkStr.slice(cellStart - chunkStart, absPos - chunkStart);
+            raw = sliceStr(chunkStr, cellStart - chunkStart, absPos - chunkStart);
           } else {
             raw = decodeField(bytes, cellStart, absPos);
           }
@@ -1640,13 +1875,13 @@ function parseChunkAnalytics(
           str = "";
         } else if (
           contentStart >= chunkStart &&
-          (!chunkNonAscii || isRangeASCII(nonAsciiMap, contentStart - chunkStart, absPos - chunkStart))
+          (!chunkNonAscii || isRangeASCII(nonAsciiMap, contentStart - chunkStart, absPos - chunkStart) || isShortASCIIField(bytes, contentStart, absPos))
         ) {
           if (chunkStr === null) chunkStr = decodeChunkStr(bytes, chunkStart, chunkEnd, chunkNonAscii);
-          const raw = chunkStr.slice(contentStart - chunkStart, contentEnd - chunkStart);
+          const raw = sliceStr(chunkStr, contentStart - chunkStart, contentEnd - chunkStart);
           str = hasEscaped ? raw.replace(/""/g, '"') : raw;
           if (tailStart < absPos) {
-            str += chunkStr.slice(tailStart - chunkStart, absPos - chunkStart);
+            str += sliceStr(chunkStr, tailStart - chunkStart, absPos - chunkStart);
           }
         } else {
           str = decodeQuotedBytes(bytes, contentStart, contentEnd, hasEscaped, decodeField);
@@ -1690,13 +1925,18 @@ function parseChunkAnalytics(
         st.scratchValues = new Array(headerLen);
         activeRow = st.scratchValues;
         needHeader = false;
+        colRowStart = nextCellStart;
       } else {
         if (castBool && compiledCasts === null && sampleCount < SAMPLE_ROWS) {
           const limit = rowBuilder !== null && col > headerLen ? headerLen : col;
-          colKinds = recordSampledRowKinds(colKinds, activeRow, limit);
+          colKinds = recordSampledRowKinds(colKinds, activeRow, limit, sampleCount);
           sampleCount++;
         }
         if (columnar !== null) {
+          if (columnar.rowCount === 0) {
+            const rowBytes = Math.max(col * 4, nextCellStart - colRowStart);
+            columnar.setInitialRowEstimate(Math.ceil((totalLen / rowBytes) * 1.15));
+          }
           columnar.pushRow(activeRow, col);
         } else if (rowBuilder !== null) {
           while (col < headerLen) activeRow[col++] = undefined;
@@ -1760,7 +2000,7 @@ function createWASMParseState(
   }
   const wasmRawReader: WASMUnquotedRawChunkReader | null =
     headers !== null && projection === null && columnar === null
-      ? createWASMUnquotedRawChunkReader(headers)
+      ? createWASMUnquotedRawChunkReader(headers, out !== null)
       : null;
   const headerLen = headers ? headers.length : 0;
   const scratchValues: unknown[] | null = headers ? new Array(headerLen) : null;
@@ -1780,12 +2020,15 @@ function createWASMParseState(
     wasmQuotedRawCompiled: false,
     wasmQuotedCastReader: null,
     wasmQuotedCastCompiled: false,
+    wasmUtf8RawReader: null,
+    wasmUtf8RawCompiled: false,
+    wasmUtf8CastReader: null,
+    wasmUtf8CastCompiled: false,
     wasmProjRowReader: null,
     wasmProjRowReaderQuoted: null,
     wasmProjRowCompiled: false,
     wasmCastReader: null,
     wasmCastReaderCompiled: false,
-    wasmCastNeedsStr: false,
     batchCursor: callback || totalLen >= 2 ** 31 ? [0, 0, 0, -1] : new Int32Array(4),
     headerLen,
     scratchValues,
@@ -1794,7 +2037,7 @@ function createWASMParseState(
     col: 0,
     rowIndex: 0,
     colKinds: null,
-    sampleCount: 0,
+    sampleCount: !hasHeader && initialHeaders === null ? -1 : 0,
     state: STATE_CELL_START,
     cellStart: 0,
     contentStart: 0,
@@ -1844,7 +2087,7 @@ function scanSkippedBytes(
     // Bound the speculative scan when the target lies near the beginning.
     const size = Math.min(length - start, WASM_CHUNK_SIZE, Math.max(WASM_CROSSOVER_BYTES, remaining * 128));
     if (bytes.buffer !== memoryU8.buffer || bytes.byteOffset + start !== WASM_INPUT_OFFSET) {
-      memoryU8.set(bytes.subarray(start, start + size), WASM_INPUT_OFFSET);
+      copyIntoWASM(memoryU8, bytes, start, start + size);
     }
     // The scanner gives quotes precedence over the requested cell delimiter.
     const count = scanner.scan(size, 34);
@@ -1929,6 +2172,8 @@ function processWASMRange(
 ): void {
   const { bytes } = st;
   // Smaller decoded strings keep callback-only scans out of large allocation arenas.
+  // Snap each 32 KB block boundary back up to 512 bytes onto a physical LF so
+  // chunk transitions land cleanly on row boundaries instead of splitting rows.
   const blockSize = st.callback ? CALLBACK_BLOCK_SIZE : WASM_CHUNK_SIZE;
   const { memoryU8, headerI32 } = scanner;
 
@@ -1936,10 +2181,21 @@ function processWASMRange(
   const outerTape = activeTapeLength ? scanner.tapeU32.slice(0, activeTapeLength) : null;
   const outerMap = outerTape ? scanner.nonAsciiMap.slice(0, activeMapLength) : null;
   try {
-    for (let chunkStart = start; chunkStart < end; chunkStart += blockSize) {
-      const chunkEnd = Math.min(chunkStart + blockSize, end);
+    for (let nextStart = start; nextStart < end;) {
+      const chunkStart = nextStart;
+      let chunkEnd = Math.min(chunkStart + blockSize, end);
+      if (st.callback && chunkEnd < end) {
+        const minEnd = Math.max(chunkStart + 1024, chunkEnd - 512);
+        for (let p = chunkEnd; p >= minEnd; p--) {
+          if (bytes[p - 1] === 10) {
+            chunkEnd = p;
+            break;
+          }
+        }
+      }
+      nextStart = chunkEnd;
       const chunkLen = chunkEnd - chunkStart;
-      memoryU8.set(bytes.subarray(chunkStart, chunkEnd), WASM_INPUT_OFFSET);
+      copyIntoWASM(memoryU8, bytes, chunkStart, chunkEnd);
 
       const eventCount = scanner.scan(chunkLen, delimCode);
       activeTapeLength = eventCount;
@@ -1959,21 +2215,19 @@ function processWASMRange(
         !castBool && compiledCasts === null && !chunkNonAscii
       ) {
         st.wasmQuotedRawCompiled = true;
-        st.wasmRawReader = createWASMQuotedRawChunkReader(st.expectedCols);
+        st.wasmRawReader = createWASMQuotedRawChunkReader(st.expectedCols, false);
       }
 
       if (!chunkHasQuotes && st.state === STATE_CELL_START && !chunkNonAscii && compiledCasts === null) {
         if (!castBool) {
           parseChunkUnquotedRawASCII(st, chunkStart, chunkEnd, eventCount);
-          continue;
-        }
-        if (!st.needHeader) {
+        } else {
           parseChunkUnquotedCastASCII(st, chunkStart, chunkEnd, eventCount);
-          continue;
         }
+        continue;
       }
 
-      if (!chunkNonAscii && !st.needHeader && compiledCasts === null) {
+      if (!chunkNonAscii && compiledCasts === null) {
         if (!castBool) {
           parseChunkQuotedRawASCII(st, chunkStart, chunkEnd, eventCount);
         } else {
@@ -2126,7 +2380,7 @@ export function createWASMStreamParser(
 
   function reserve(size: number): void {
     if (pending.length >= size) return;
-    const next = new Uint8Array(Math.max(256, size, pending.length * 2));
+    const next = allocBytes(Math.max(256, size, pending.length * 2));
     if (pendingLen > 0) next.set(pending.subarray(0, pendingLen));
     pending = next;
   }
@@ -2177,7 +2431,13 @@ export function createWASMStreamParser(
         // Complete the boundary row in owned memory. When this physical LF is
         // quoted, consume() retains the partial field and append() resumes it.
         if (chunk.length > 4096) {
-          const lf = chunk.subarray(0, 1024).indexOf(10);
+          let lf = -1;
+          for (let i = 0; i < 1024; i++) {
+            if (chunk[i] === 10) {
+              lf = i;
+              break;
+            }
+          }
           if (lf !== -1) {
             append(chunk.subarray(0, lf + 1));
             chunk = chunk.subarray(lf + 1);

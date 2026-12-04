@@ -11,9 +11,16 @@ export type CSVAsyncStreamInput =
   | ReadableStream<Uint8Array | string>
   | AsyncIterable<Uint8Array | string>;
 export type CSVStreamInput = CSVSyncStreamInput | CSVAsyncStreamInput;
+
+export type CSVEncodeRow = readonly unknown[] | Record<string, unknown>;
 export type CSVEncodeInput =
-  | readonly (readonly unknown[] | Record<string, unknown>)[]
+  | readonly CSVEncodeRow[]
   | Record<string, Float64Array | readonly unknown[]>;
+export type CSVSyncStreamEncodeInput =
+  | CSVEncodeInput
+  | Iterable<CSVEncodeRow>;
+export type CSVAsyncStreamEncodeInput = AsyncIterable<CSVEncodeRow>;
+export type CSVStreamEncodeInput = CSVSyncStreamEncodeInput | CSVAsyncStreamEncodeInput;
 
 export type CSVParseCastName =
   | "String"
@@ -48,10 +55,8 @@ export type CSVColumnarResult = Record<string, CSVColumnData>;
 export interface CSVOptions {
   header?: boolean | readonly string[];
   cast?: CSVCastOption;
-  lineDelimiter?: string;
-  line?: string;
-  cellDelimiter?: string;
   delimiter?: string;
+  newline?: string;
   columns?: readonly string[];
   layout?: "rows" | "columns";
   skip?: number;
