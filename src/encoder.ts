@@ -1,4 +1,4 @@
-import type { CSVColumnData, CSVSerializeMap, ResolvedEncodeOptions } from "./types";
+import type { CSVSerializeMap, ResolvedEncodeOptions } from "./types";
 
 export type CSVColumnarEncodeInput = Record<string, Float64Array | readonly unknown[]>;
 
@@ -32,8 +32,10 @@ const SAFE_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const JIT_MAX_KEYS = 64;
 const JIT_CACHE_MAX = 64;
 const TREE_BATCH_SIZE = 256;
+const V8_FLAT_BATCH_SIZE = 512;
 const V8_FLATTEN_ROW_THRESHOLD = 1024;
 const SCHEMA_SAMPLE_COUNT = 5;
+const MIN_PROFILE_ROWS = 17;
 
 // JSC (Bun) uses cheap lazy rope strings where batched `+=` is fastest, whereas V8
 // (Node/Chrome) accumulates large ConsString trees under `+=` that inflate RSS and GC;
@@ -41,8 +43,42 @@ const SCHEMA_SAMPLE_COUNT = 5;
 const USE_ROPE_CONCAT =
   typeof (globalThis as Record<string, unknown>).Bun !== "undefined";
 
+// For a narrow range of decimal measurements, the cent value usually identifies
+// a reusable spelling. Compare the original number so collisions never round it.
+const DECIMAL_SLOTS = 1024;
+let decimalCache: { values: Float64Array; texts: (string | undefined)[] } | undefined;
+
+function formatDecimal(value: number): string | number {
+  if (typeof value !== "number" || value === (value | 0)) return value;
+  const cents = Math.round(value * 100);
+  if (cents / 100 !== value) return value;
+  const cache = decimalCache ??= {
+    values: new Float64Array(DECIMAL_SLOTS),
+    texts: new Array<string>(DECIMAL_SLOTS),
+  };
+  const slot = cents & (DECIMAL_SLOTS - 1);
+  if (cache.values[slot] !== value) {
+    cache.values[slot] = value;
+    // A first occurrence can use native interpolation without retaining a string.
+    cache.texts[slot] = undefined;
+    return value;
+  }
+  return cache.texts[slot] ??= String(value);
+}
+
+function escapeQuotes(str: string): string {
+  const first = str.indexOf('"');
+  if (first === -1) return str;
+  const second = str.indexOf('"', first + 1);
+  if (second === -1) return str.slice(0, first + 1) + str.slice(first);
+  if (str.indexOf('"', second + 1) === -1) {
+    return str.slice(0, first + 1) + str.slice(first, second + 1) + str.slice(second);
+  }
+  return str.replace(QUOTE_REGEX, '""');
+}
+
 function escapeCSVString(str: string): string {
-  return str.indexOf('"') === -1 ? '"' + str + '"' : '"' + str.replace(QUOTE_REGEX, '""') + '"';
+  return '"' + escapeQuotes(str) + '"';
 }
 
 export const DEFAULT_SERIALIZE: CSVSerializeMap = {
@@ -83,22 +119,19 @@ function serializeAuto(map: CSVSerializeMap, val: unknown): unknown {
 
 function encodeCellDefault(val: unknown): string {
   if (val == null) return "";
-  const t = typeof val;
-  if (t === "string") {
-    const s = val as string;
-    return s.indexOf('"') === -1 ? '"' + s + '"' : '"' + s.replace(QUOTE_REGEX, '""') + '"';
-  }
-  if (t === "number" || t === "boolean") return String(val);
+  if (typeof val === "string") return escapeCSVString(val);
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
   return escapeCSVString(String(val));
 }
 
 function encodeHeaderRow(headers: readonly string[], delim: string): string {
   if (headers.length === 0) return "";
-  let line = escapeCSVString(String(headers[0]!));
+  const boundary = '"' + delim + '"';
+  let line = '"' + escapeQuotes(String(headers[0]!));
   for (let i = 1; i < headers.length; i++) {
-    line += delim + escapeCSVString(String(headers[i]!));
+    line += boundary + escapeQuotes(String(headers[i]!));
   }
-  return line;
+  return line + '"';
 }
 
 type CompiledEncodeFn = (value: unknown) => unknown;
@@ -132,7 +165,7 @@ type CompiledObjectTreeFn = (
   end: number,
   hdr: string,
   hasHdr: boolean,
-  qr: RegExp,
+  fmt: typeof formatDecimal,
   esc: (s: string) => string
 ) => string;
 
@@ -140,7 +173,7 @@ type CompiledObjectStreamFn = (
   data: readonly Record<string, unknown>[],
   cb: (line: string, index: number) => void,
   startIdx: number,
-  qr: RegExp,
+  fmt: typeof formatDecimal,
   esc: (s: string) => string
 ) => void;
 
@@ -150,7 +183,7 @@ type CompiledArrayTreeFn = (
   end: number,
   hdr: string,
   hasHdr: boolean,
-  qr: RegExp,
+  fmt: typeof formatDecimal,
   esc: (s: string) => string,
   fallbackRow: (row: readonly unknown[], delim: string) => string,
   delim: string
@@ -162,7 +195,7 @@ type CompiledColumnarTreeFn = (
   end: number,
   hdr: string,
   hasHdr: boolean,
-  qr: RegExp,
+  fmt: typeof formatDecimal,
   esc: (s: string) => string
 ) => string;
 
@@ -193,6 +226,32 @@ function propAccessExpr(key: string): string {
   return `o[${kLit}]`;
 }
 
+// Refine the existing type sample without reading user-provided rows a second time.
+// Typed numeric columns can omit the per-cell type guard in the generated code.
+function profileTag(tag: string, samples: unknown[], typed = false): string {
+  if (tag === "s") {
+    for (const text of samples as string[]) {
+      if (text.indexOf('"') !== -1) return "q";
+    }
+    return "s";
+  }
+  if (tag !== "n") return typed ? "f" : tag;
+  let minCents = Infinity;
+  let maxCents = -Infinity;
+  let hasFraction = false;
+  for (const value of samples as number[]) {
+    const cents = Math.round(value * 100);
+    if (cents / 100 !== value) return typed ? "f" : "n";
+    minCents = Math.min(minCents, cents);
+    maxCents = Math.max(maxCents, cents);
+    hasFraction ||= !Number.isInteger(value);
+  }
+  // Uppercase tags can trust the numeric type of a full Float64Array.
+  if (hasFraction && maxCents - minCents < DECIMAL_SLOTS) return typed ? "D" : "d";
+  if (minCents === 0 && maxCents === 100) return typed ? "I" : "i";
+  return typed ? "f" : "n";
+}
+
 function inferObjectSchemaTags(
   data: readonly Record<string, unknown>[],
   keys: readonly string[]
@@ -202,6 +261,7 @@ function inferObjectSchemaTags(
   const sampleCount = len < SCHEMA_SAMPLE_COUNT ? len : SCHEMA_SAMPLE_COUNT;
   const step = sampleCount > 1 ? Math.floor((len - 1) / (sampleCount - 1)) : 1;
 
+  const samples = !jitDisabled && len >= MIN_PROFILE_ROWS ? new Array<unknown>(sampleCount) : null;
   let tags = "";
   for (let c = 0; c < kLen; c++) {
     const key = keys[c]!;
@@ -209,6 +269,7 @@ function inferObjectSchemaTags(
     for (let s = 0; s < sampleCount; s++) {
       const idx = s === sampleCount - 1 ? len - 1 : s * step;
       const v = data[idx]![key];
+      if (samples !== null) samples[s] = v;
       const t = typeof v;
       const cur = t === "string" ? "s" : t === "number" ? "n" : t === "boolean" ? "b" : "x";
       if (tag === "") {
@@ -218,7 +279,7 @@ function inferObjectSchemaTags(
         break;
       }
     }
-    tags += tag || "x";
+    tags += samples === null ? tag : profileTag(tag, samples);
   }
   return tags;
 }
@@ -231,6 +292,7 @@ function inferArraySchemaTags(
   const sampleCount = len < SCHEMA_SAMPLE_COUNT ? len : SCHEMA_SAMPLE_COUNT;
   const step = sampleCount > 1 ? Math.floor((len - 1) / (sampleCount - 1)) : 1;
 
+  const samples = !jitDisabled && len >= MIN_PROFILE_ROWS ? new Array<unknown>(sampleCount) : null;
   let tags = "";
   for (let c = 0; c < cols; c++) {
     let tag = "";
@@ -242,6 +304,7 @@ function inferArraySchemaTags(
         break;
       }
       const v = row[c];
+      if (samples !== null) samples[s] = v;
       const t = typeof v;
       const cur = t === "string" ? "s" : t === "number" ? "n" : t === "boolean" ? "b" : "x";
       if (tag === "") {
@@ -251,7 +314,7 @@ function inferArraySchemaTags(
         break;
       }
     }
-    tags += tag || "x";
+    tags += samples === null ? tag : profileTag(tag, samples);
   }
   return tags;
 }
@@ -276,33 +339,52 @@ function buildSpecializedRowParts(
   for (let i = 0; i < count; i++) {
     const v = `v${i}`;
     vars[i] = `${v} = ${getVarExpr(i)}`;
-    const tag = tags.charCodeAt(i);
+    const tag = tags[i];
+    let separator = i + 1 < count ? dLit : "";
     const genericCell =
       `(${v} == null ? '' : typeof ${v} === 'string' ? ` +
-      `(${v}.indexOf('"') === -1 ? '"' + ${v} + '"' : '"' + ${v}.replace(qr, '""') + '"') : ` +
-      `(typeof ${v} === 'number' || typeof ${v} === 'boolean') ? ${v} : esc(String(${v})))`;
+      `('"' + esc(${v}) + '"') : ` +
+      `(typeof ${v} === 'number' || typeof ${v} === 'boolean') ? ${v} : '"' + esc(String(${v})) + '"')`;
 
-    if (tag === 102 /* 'f' - guaranteed Float64Array */) {
+    if (tag === "i" || tag === "I") {
+      if (tag === "i") guards.push(`typeof ${v} === 'number'`);
+      const suffix = i + 1 < count && delim.length === 1 ? delim : "";
+      if (suffix) {
+        separator = "";
+        fastExprs[i] = `\${${v} === 0 ? ${JSON.stringify("0" + suffix)} : ${v} === 1 ? ${JSON.stringify("1" + suffix)} : \`\${${v}}\` + ${JSON.stringify(suffix)}}`;
+      } else {
+        fastExprs[i] = `\${${v}}`;
+      }
+    } else if (tag === "d" || tag === "D") {
+      if (tag === "d") guards.push(`typeof ${v} === 'number'`);
+      fastExprs[i] = `\${fmt(${v})}`;
+    } else if (tag === "f") {
       fastExprs[i] = `\${${v}}`;
-    } else if (tag === 115 /* 's' */) {
+    } else if (tag === "q") {
+      guards.push(`typeof ${v} === 'string'`);
+      fastExprs[i] = `"\${esc(${v})}"`;
+    } else if (tag === "s") {
       guards.push(`typeof ${v} === 'string' && ${v}.indexOf('"') === -1`);
       fastExprs[i] = `"\${${v}}"`;
-    } else if (tag === 110 /* 'n' */) {
+    } else if (tag === "n") {
       guards.push(`typeof ${v} === 'number'`);
       fastExprs[i] = `\${${v}}`;
-    } else if (tag === 98 /* 'b' */) {
+    } else if (tag === "b") {
       guards.push(`typeof ${v} === 'boolean'`);
-      fastExprs[i] = `\${${v}}`;
+      const suffix = i + 1 < count ? delim : "";
+      separator = "";
+      fastExprs[i] = `\${${v} ? ${JSON.stringify("true" + suffix)} : ${JSON.stringify("false" + suffix)}}`;
     } else {
       fastExprs[i] = `\${${genericCell}}`;
     }
+    fastExprs[i] += separator;
     slowExprs[i] = `\${${genericCell}}`;
   }
 
   return {
     varsDecl: vars.join(", "),
     guardExpr: guards.length > 0 ? guards.join(" && ") : null,
-    fastRow: fastExprs.join(dLit),
+    fastRow: fastExprs.join(""),
     slowRow: slowExprs.join(dLit),
   };
 }
@@ -313,6 +395,72 @@ function cacheSet<V>(cache: Map<string, V>, key: string, value: V): void {
     if (oldest !== undefined) cache.delete(oldest);
   }
   cache.set(key, value);
+}
+
+function buildTreeBody(
+  nl: string,
+  writeRow: (target: string, append: boolean) => string,
+  init = ""
+): string {
+  const setup = init + "var r = start, out = hdr;";
+  const ropeLoop =
+    `if (!hasHdr) { ${writeRow("out", false)} r++; }` +
+    `while (r < end) { var stop = r + ${TREE_BATCH_SIZE}; if (stop > end) stop = end; var chunk = "";` +
+    `for (; r < stop; r++) { ${writeRow("chunk", true)} } out += chunk; } return out;`;
+  if (USE_ROPE_CONCAT) return setup + ropeLoop;
+
+  // Joining each block flattens its rows. Appending those blocks avoids a
+  // second copy of the complete result and keeps V8's rope shallow.
+  return setup +
+    `if (end - start <= ${V8_FLATTEN_ROW_THRESHOLD}) { ${ropeLoop} }` +
+    `var nlStr = ${JSON.stringify(nl)}, buf = new Array(${V8_FLAT_BATCH_SIZE});` +
+    `while (r < end) { var n = Math.min(${V8_FLAT_BATCH_SIZE}, end - r);` +
+    `var prefix = r === start && !hasHdr ? "" : nlStr;` +
+    `for (var i = 0; i < n; i++, r++) { ${writeRow("buf[i]", false)} }` +
+    `buf.length = n; out += prefix + buf.join(nlStr); } return out;`;
+}
+
+type RangeTree<Data, Extra extends unknown[]> = (
+  data: Data,
+  start: number,
+  end: number,
+  header: string,
+  hasHeader: boolean,
+  format: typeof formatDecimal,
+  ...extra: Extra
+) => string;
+
+function confirmDecimalRange<Data, Extra extends unknown[]>(
+  compiled: RangeTree<Data, Extra>,
+  tags: string,
+  compileNative: (tags: string) => RangeTree<Data, Extra> | null,
+  captureColumns?: (data: Data) => Data
+): RangeTree<Data, Extra> {
+  const count = tags.match(/[dD]/g)?.length ?? 0;
+  if (count === 0) return compiled;
+  const nativeTags = tags.replaceAll("d", "n").replaceAll("D", "f");
+  let native: RangeTree<Data, Extra> | null = null;
+  return (data, start, end, header, hasHeader, format, ...extra) => {
+    if (end - start <= 256) return compiled(data, start, end, header, hasHeader, format, ...extra);
+    // Encode the prefix once. A narrow cent range can span at most two cache
+    // pages per field. A mismatch routes the rest through native interpolation.
+    const input = captureColumns ? captureColumns(data) : data;
+    const pages = new Set<number>();
+    let narrow = true;
+    const prefixEnd = start + 16;
+    const probe = (value: number): number => {
+      if (typeof value !== "number") return value;
+      const cents = Math.round(value * 100);
+      if (cents / 100 !== value) narrow = false;
+      else pages.add(Math.floor(cents / DECIMAL_SLOTS));
+      return value;
+    };
+    const prefix = compiled(input, start, prefixEnd, header, hasHeader, probe, ...extra);
+    const rest = narrow && pages.size <= 2 * count
+      ? compiled
+      : (native ??= compileNative(nativeTags)) ?? compiled;
+    return rest(input, prefixEnd, end, prefix, true, format, ...extra);
+  };
 }
 
 function getObjectTreeEncoder(
@@ -339,42 +487,9 @@ function getObjectTreeEncoder(
       ? `(${guardExpr}) ? \`${nlLit}${fastRow}\` : \`${nlLit}${slowRow}\``
       : `\`${nlLit}${slowRow}\``;
 
-    const body = USE_ROPE_CONCAT
-      ? `var out = hdr, r = start;` +
-        `if (!hasHdr) { var o = data[r++]; var ${varsDecl}; out = ${rowExpr}; }` +
-        `while (r < end) {` +
-        `var bEnd = r + ${TREE_BATCH_SIZE}; if (bEnd > end) bEnd = end;` +
-        `var c = "";` +
-        `for (; r < bEnd; r++) { var o = data[r]; var ${varsDecl}; c += ${nlRowExpr}; }` +
-        `out += c;` +
-        `}` +
-        `return out;`
-      : `var count = end - start, nlStr = ${JSON.stringify(nl)};` +
-        `if (count <= ${V8_FLATTEN_ROW_THRESHOLD}) {` +
-        `  var out = hdr, r = start;` +
-        `  if (!hasHdr) { var o = data[r++]; var ${varsDecl}; out = ${rowExpr}; }` +
-        `  while (r < end) {` +
-        `    var bEnd = r + ${TREE_BATCH_SIZE}; if (bEnd > end) bEnd = end;` +
-        `    var c = "";` +
-        `    for (; r < bEnd; r++) { var o = data[r]; var ${varsDecl}; c += ${nlRowExpr}; }` +
-        `    out += c;` +
-        `  }` +
-        `  return out;` +
-        `}` +
-        `var chunks = hasHdr ? [hdr] : [], buf = new Array(${TREE_BATCH_SIZE}), r = start;` +
-        `while (r < end) {` +
-        `  var bEnd = r + ${TREE_BATCH_SIZE}; if (bEnd > end) bEnd = end;` +
-        `  var n = bEnd - r;` +
-        `  if (n === ${TREE_BATCH_SIZE}) {` +
-        `    for (var i = 0; i < ${TREE_BATCH_SIZE}; i++, r++) { var o = data[r]; var ${varsDecl}; buf[i] = ${rowExpr}; }` +
-        `    chunks.push(buf.join(nlStr));` +
-        `  } else {` +
-        `    var tail = new Array(n);` +
-        `    for (var i = 0; i < n; i++, r++) { var o = data[r]; var ${varsDecl}; tail[i] = ${rowExpr}; }` +
-        `    chunks.push(tail.join(nlStr));` +
-        `  }` +
-        `}` +
-        `return chunks.join(nlStr);`;
+    const body = buildTreeBody(nl, (target, append) =>
+      `var o = data[r]; var ${varsDecl}; ${target} ${append ? "+=" : "="} ${append ? nlRowExpr : rowExpr};`
+    );
 
     const fn = new Function(
       "data",
@@ -382,12 +497,16 @@ function getObjectTreeEncoder(
       "end",
       "hdr",
       "hasHdr",
-      "qr",
+      "fmt",
       "esc",
       body
     ) as CompiledObjectTreeFn;
-    cacheSet(objectTreeCache, cacheKey, fn);
-    return fn;
+    const schemaKeys = /[dD]/.test(tags) ? keys.slice() : keys;
+    const tree = confirmDecimalRange(fn, tags, (native) =>
+      getObjectTreeEncoder(schemaKeys, native, delim, nl)
+    );
+    cacheSet(objectTreeCache, cacheKey, tree);
+    return tree;
   } catch {
     jitDisabled = true;
     return null;
@@ -417,7 +536,7 @@ function getObjectStreamEncoder(
       `for (var r = 0; r < len; r++) {` +
       `var o = data[r]; var ${varsDecl}; cb(${rowExpr}, idx++);` +
       `}`;
-    const fn = new Function("data", "cb", "idx", "qr", "esc", body) as CompiledObjectStreamFn;
+    const fn = new Function("data", "cb", "idx", "fmt", "esc", body) as CompiledObjectStreamFn;
     cacheSet(objectStreamCache, cacheKey, fn);
     return fn;
   } catch {
@@ -455,42 +574,9 @@ function getArrayTreeEncoder(
           }; } else { ${target} += ${JSON.stringify(nl)} + fb(o, delim); }`
         : `if (o.length === ${cols}) { var ${varsDecl}; ${target} = ${sameLenRow}; } else { ${target} = fb(o, delim); }`;
 
-    const body = USE_ROPE_CONCAT
-      ? `var out = hdr, r = start;` +
-        `if (!hasHdr) { var o = data[r++]; ${assignRow("out", false)} }` +
-        `while (r < end) {` +
-        `var bEnd = r + ${TREE_BATCH_SIZE}; if (bEnd > end) bEnd = end;` +
-        `var c = "";` +
-        `for (; r < bEnd; r++) { var o = data[r]; ${assignRow("c", true)} }` +
-        `out += c;` +
-        `}` +
-        `return out;`
-      : `var count = end - start, nlStr = ${JSON.stringify(nl)};` +
-        `if (count <= ${V8_FLATTEN_ROW_THRESHOLD}) {` +
-        `  var out = hdr, r = start;` +
-        `  if (!hasHdr) { var o = data[r++]; ${assignRow("out", false)} }` +
-        `  while (r < end) {` +
-        `    var bEnd = r + ${TREE_BATCH_SIZE}; if (bEnd > end) bEnd = end;` +
-        `    var c = "";` +
-        `    for (; r < bEnd; r++) { var o = data[r]; ${assignRow("c", true)} }` +
-        `    out += c;` +
-        `  }` +
-        `  return out;` +
-        `}` +
-        `var chunks = hasHdr ? [hdr] : [], buf = new Array(${TREE_BATCH_SIZE}), r = start;` +
-        `while (r < end) {` +
-        `  var bEnd = r + ${TREE_BATCH_SIZE}; if (bEnd > end) bEnd = end;` +
-        `  var n = bEnd - r;` +
-        `  if (n === ${TREE_BATCH_SIZE}) {` +
-        `    for (var i = 0; i < ${TREE_BATCH_SIZE}; i++, r++) { var o = data[r]; var rowStr; ${assignRow("rowStr", false)} buf[i] = rowStr; }` +
-        `    chunks.push(buf.join(nlStr));` +
-        `  } else {` +
-        `    var tail = new Array(n);` +
-        `    for (var i = 0; i < n; i++, r++) { var o = data[r]; var rowStr; ${assignRow("rowStr", false)} tail[i] = rowStr; }` +
-        `    chunks.push(tail.join(nlStr));` +
-        `  }` +
-        `}` +
-        `return chunks.join(nlStr);`;
+    const body = buildTreeBody(nl, (target, append) =>
+      `var o = data[r]; ${assignRow(target, append)}`
+    );
 
     const fn = new Function(
       "data",
@@ -498,14 +584,15 @@ function getArrayTreeEncoder(
       "end",
       "hdr",
       "hasHdr",
-      "qr",
+      "fmt",
       "esc",
       "fb",
       "delim",
       body
     ) as CompiledArrayTreeFn;
-    cacheSet(arrayTreeCache, cacheKey, fn);
-    return fn;
+    const tree = confirmDecimalRange(fn, tags, (native) => getArrayTreeEncoder(cols, native, delim, nl));
+    cacheSet(arrayTreeCache, cacheKey, tree);
+    return tree;
   } catch {
     jitDisabled = true;
     return null;
@@ -569,6 +656,27 @@ function encodeObjectRowCasts(
     line += delim + String(encoded ?? "");
   }
   return line;
+}
+
+function joinFlatRows(
+  start: number,
+  end: number,
+  hdr: string,
+  hasHeader: boolean,
+  nl: string,
+  encodeRow: (r: number) => string
+): string {
+  let r = start;
+  let out = hdr;
+  const buf = new Array<string>(TREE_BATCH_SIZE);
+  while (r < end) {
+    const n = Math.min(TREE_BATCH_SIZE, end - r);
+    const prefix = r === start && !hasHeader ? "" : nl;
+    for (let i = 0; i < n; i++, r++) buf[i] = encodeRow(r);
+    buf.length = n;
+    out += prefix + buf.join(nl);
+  }
+  return out;
 }
 
 export interface EncodeRangeSession {
@@ -655,10 +763,15 @@ export function createEncodeSession(
               end,
               hdr,
               useHdr,
-              QUOTE_REGEX,
-              escapeCSVString,
+              formatDecimal,
+              escapeQuotes,
               encodeArrayRowDefault,
               delim
+            );
+          }
+          if (!USE_ROPE_CONCAT && end - start > V8_FLATTEN_ROW_THRESHOLD) {
+            return joinFlatRows(start, end, hdr, useHdr, nl, (r) =>
+              encodeArrayRowDefault(arrData[r]!, delim)
             );
           }
           let out = hdr;
@@ -677,6 +790,11 @@ export function createEncodeSession(
           return out;
         }
         const castLen = compiledCasts.length;
+        if (!USE_ROPE_CONCAT && end - start > V8_FLATTEN_ROW_THRESHOLD) {
+          return joinFlatRows(start, end, hdr, useHdr, nl, (r) =>
+            encodeArrayRowCasts(arrData[r]!, delim, compiledCasts, castLen)
+          );
+        }
         let out = hdr;
         let r = start;
         if (!useHdr) {
@@ -718,7 +836,12 @@ export function createEncodeSession(
         }
         if (compiledCasts === null) {
           if (objTreeFn !== null) {
-            return objTreeFn(objData, start, end, hdr, useHdr, QUOTE_REGEX, escapeCSVString);
+            return objTreeFn(objData, start, end, hdr, useHdr, formatDecimal, escapeQuotes);
+          }
+          if (!USE_ROPE_CONCAT && end - start > V8_FLATTEN_ROW_THRESHOLD) {
+            return joinFlatRows(start, end, hdr, useHdr, nl, (r) =>
+              encodeObjectRowDefault(objData[r]!, objectKeys!, kLen, delim)
+            );
           }
           let out = hdr;
           let r = start;
@@ -736,6 +859,11 @@ export function createEncodeSession(
           return out;
         }
         const castLen = compiledCasts.length;
+        if (!USE_ROPE_CONCAT && end - start > V8_FLATTEN_ROW_THRESHOLD) {
+          return joinFlatRows(start, end, hdr, useHdr, nl, (r) =>
+            encodeObjectRowCasts(objData[r]!, objectKeys!, kLen, delim, compiledCasts, castLen)
+          );
+        }
         let out = hdr;
         let r = start;
         if (!useHdr) {
@@ -773,14 +901,18 @@ function inferColumnarSchemaTags(
   const sampleCount = rowCount < SCHEMA_SAMPLE_COUNT ? rowCount : SCHEMA_SAMPLE_COUNT;
   const step = sampleCount > 1 ? Math.floor((rowCount - 1) / (sampleCount - 1)) : 1;
 
+  const samples = !jitDisabled && rowCount >= MIN_PROFILE_ROWS ? new Array<unknown>(sampleCount) : null;
   let tags = "";
   for (let c = 0; c < cLen; c++) {
     const col = cols[c]!;
-    if (col instanceof Float64Array && col.length >= rowCount) {
-      tags += "f";
-      continue;
-    }
-    if (col.length < rowCount) {
+    const typed = col instanceof Float64Array && col.length >= rowCount;
+    if (typed) {
+      // A proxy around a typed array can intercept element reads during sampling.
+      if (samples === null || !ArrayBuffer.isView(col)) {
+        tags += "f";
+        continue;
+      }
+    } else if (col.length < rowCount) {
       tags += "x";
       continue;
     }
@@ -788,6 +920,7 @@ function inferColumnarSchemaTags(
     for (let s = 0; s < sampleCount; s++) {
       const idx = s === sampleCount - 1 ? rowCount - 1 : s * step;
       const v = col[idx];
+      if (samples !== null) samples[s] = v;
       const t = typeof v;
       const cur = t === "string" ? "s" : t === "number" ? "n" : t === "boolean" ? "b" : "x";
       if (tag === "") {
@@ -797,7 +930,7 @@ function inferColumnarSchemaTags(
         break;
       }
     }
-    tags += tag || "x";
+    tags += samples === null ? tag : profileTag(tag, samples, typed);
   }
   return tags;
 }
@@ -832,42 +965,12 @@ function getColumnarTreeEncoder(
       ? `(${guardExpr}) ? \`${nlLit}${fastRow}\` : \`${nlLit}${slowRow}\``
       : `\`${nlLit}${fastRow}\``;
 
-    const body = USE_ROPE_CONCAT
-      ? `${colsInit} var out = hdr, r = start;` +
-        `if (!hasHdr) { var ${varsDecl}; out = ${rowExpr}; r++; }` +
-        `while (r < end) {` +
-        `var bEnd = r + ${TREE_BATCH_SIZE}; if (bEnd > end) bEnd = end;` +
-        `var c = "";` +
-        `for (; r < bEnd; r++) { var ${varsDecl}; c += ${nlRowExpr}; }` +
-        `out += c;` +
-        `}` +
-        `return out;`
-      : `${colsInit} var count = end - start, nlStr = ${JSON.stringify(nl)};` +
-        `if (count <= ${V8_FLATTEN_ROW_THRESHOLD}) {` +
-        `  var out = hdr, r = start;` +
-        `  if (!hasHdr) { var ${varsDecl}; out = ${rowExpr}; r++; }` +
-        `  while (r < end) {` +
-        `    var bEnd = r + ${TREE_BATCH_SIZE}; if (bEnd > end) bEnd = end;` +
-        `    var c = "";` +
-        `    for (; r < bEnd; r++) { var ${varsDecl}; c += ${nlRowExpr}; }` +
-        `    out += c;` +
-        `  }` +
-        `  return out;` +
-        `}` +
-        `var chunks = hasHdr ? [hdr] : [], buf = new Array(${TREE_BATCH_SIZE}), r = start;` +
-        `while (r < end) {` +
-        `  var bEnd = r + ${TREE_BATCH_SIZE}; if (bEnd > end) bEnd = end;` +
-        `  var n = bEnd - r;` +
-        `  if (n === ${TREE_BATCH_SIZE}) {` +
-        `    for (var i = 0; i < ${TREE_BATCH_SIZE}; i++, r++) { var ${varsDecl}; buf[i] = ${rowExpr}; }` +
-        `    chunks.push(buf.join(nlStr));` +
-        `  } else {` +
-        `    var tail = new Array(n);` +
-        `    for (var i = 0; i < n; i++, r++) { var ${varsDecl}; tail[i] = ${rowExpr}; }` +
-        `    chunks.push(tail.join(nlStr));` +
-        `  }` +
-        `}` +
-        `return chunks.join(nlStr);`;
+    const body = buildTreeBody(
+      nl,
+      (target, append) =>
+        `var ${varsDecl}; ${target} ${append ? "+=" : "="} ${append ? nlRowExpr : rowExpr};`,
+      colsInit
+    );
 
     const fn = new Function(
       "cols",
@@ -875,12 +978,22 @@ function getColumnarTreeEncoder(
       "end",
       "hdr",
       "hasHdr",
-      "qr",
+      "fmt",
       "esc",
       body
     ) as CompiledColumnarTreeFn;
-    cacheSet(columnarTreeCache, cacheKey, fn);
-    return fn;
+    const tree = confirmDecimalRange(
+      fn, tags,
+      (native) => getColumnarTreeEncoder(colsCount, native, delim, nl),
+      (columns) => {
+        // Both parts of one range must observe the same column references.
+        const captured = new Array<Float64Array | readonly unknown[]>(colsCount);
+        for (let i = 0; i < colsCount; i++) captured[i] = columns[i]!;
+        return captured;
+      }
+    );
+    cacheSet(columnarTreeCache, cacheKey, tree);
+    return tree;
   } catch {
     jitDisabled = true;
     return null;
@@ -976,7 +1089,12 @@ export function createColumnarEncodeSession(
       }
       if (compiledCasts === null) {
         if (colTreeFn !== null) {
-          return colTreeFn(columns, start, end, hdr, useHdr, QUOTE_REGEX, escapeCSVString);
+          return colTreeFn(columns, start, end, hdr, useHdr, formatDecimal, escapeQuotes);
+        }
+        if (!USE_ROPE_CONCAT && end - start > V8_FLATTEN_ROW_THRESHOLD) {
+          return joinFlatRows(start, end, hdr, useHdr, nl, (r) =>
+            encodeColumnarRowDefault(columns, cLen, r, delim)
+          );
         }
         let out = hdr;
         let r = start;
@@ -994,6 +1112,11 @@ export function createColumnarEncodeSession(
         return out;
       }
       const castLen = compiledCasts.length;
+      if (!USE_ROPE_CONCAT && end - start > V8_FLATTEN_ROW_THRESHOLD) {
+        return joinFlatRows(start, end, hdr, useHdr, nl, (r) =>
+          encodeColumnarRowCasts(columns, cLen, r, delim, compiledCasts, castLen)
+        );
+      }
       let out = hdr;
       let r = start;
       if (!useHdr) {
@@ -1165,7 +1288,7 @@ export function encodeData(
         const tags = inferObjectSchemaTags(objData, objectKeys);
         const streamFn = getObjectStreamEncoder(objectKeys, tags, delim);
         if (streamFn !== null) {
-          streamFn(objData, callback, lineIdx, QUOTE_REGEX, escapeCSVString);
+          streamFn(objData, callback, lineIdx, formatDecimal, escapeQuotes);
           return undefined;
         }
       }

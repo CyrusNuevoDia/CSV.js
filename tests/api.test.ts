@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
+import { createColumnarEncodeSession, createEncodeSession } from "../src/encoder";
 import CSV from "../src/index";
 
 const fixturesDir = path.join(import.meta.dir, "fixtures", "historical");
@@ -190,6 +191,81 @@ describe("CSV v3.6.4 API contract", () => {
     CSV.forEach([{ x: 1 }, { x: 2 }], { header: true }, (line) => staticLines.push(line));
     expect(staticLines).toEqual(['"x"', "1", "2"]);
   });
+
+  test("range encoders preserve exact numeric spellings after the data changes", () => {
+    const numeric = new Float64Array(80).fill(1.25);
+    const arrays = Array.from(numeric, (value) => [value]);
+    const objects = Array.from(numeric, (value) => ({ value }));
+    const options = { header: false, cast: true, lineDelimiter: "\n", cellDelimiter: "," };
+    const sessions = [
+      createEncodeSession(arrays, options),
+      createEncodeSession(objects, options),
+      createColumnarEncodeSession([numeric], ["value"], numeric.length, options),
+    ];
+
+    // 1.25 and 11.49 collide in the decimal cache. The neighboring float has
+    // the same rounded cents as 1.25 but needs a different CSV spelling.
+    const values = [1.25, 11.49, 1.25, 1.2500000000000002, -0, NaN, -Infinity, Number.MIN_VALUE];
+    for (const [i, value] of values.entries()) {
+      numeric[i + 1] = value;
+      arrays[i + 1]![0] = value;
+      objects[i + 1]!.value = value;
+    }
+    for (const session of sessions) {
+      expect(session.encodeRange(1, 9, false)).toBe(
+        "1.25\n11.49\n1.25\n1.2500000000000002\n0\nNaN\n-Infinity\n5e-324"
+      );
+    }
+  });
+
+  test("sampled quoted strings preserve adjacent quotes, Unicode, and late type changes", () => {
+    const values: unknown[] = Array(80).fill('a"b');
+    values.splice(1, 7, '"', 'a""b', '"""', '💎"\nend', null, 3, '');
+    const options = { header: ['a"b'], cellDelimiter: "\t", lineDelimiter: "\n" };
+    const rows = values.map((value) => [value]);
+    const expected = [
+      '"a""b"', '"a""b"', '""""', '"a""""b"', '"'.repeat(8), '"💎""\nend"', '', '3', '""',
+      ...Array<string>(72).fill('"a""b"'),
+    ];
+    expect(CSV.encode(rows, options)).toBe(expected.join("\n"));
+    const lines: string[] = [];
+    new CSV(rows, options).encode((line) => lines.push(line));
+    expect(lines).toEqual(expected);
+  });
+
+  test("flag columns preserve unsampled values and custom delimiters", () => {
+    for (const sep of [",", "$`"]) {
+      const rows: unknown[][] = Array.from({ length: 80 }, () => [true, 0, false]);
+      rows[19]![1] = 1;
+      const session = createEncodeSession(rows, {
+        header: false, cast: true, cellDelimiter: sep, lineDelimiter: "\n",
+      });
+      rows[1] = [false, 1, true];
+      rows[2] = [true, 2, false];
+      rows[3] = [null, "0", true];
+      expect(session.encodeRange(1, 4, false)).toBe(
+        [`false${sep}1${sep}true`, `true${sep}2${sep}false`, `${sep}"0"${sep}true`].join("\n")
+      );
+    }
+  });
+
+  test("large ranges preserve empty lines and ragged rows across batches", () => {
+    const rows: unknown[][] = Array.from({ length: 1026 }, () => [null]);
+    rows[513] = ['"'];
+    rows[1024] = [];
+    rows[1025] = [1, 2];
+    const lines = Array<string>(1025).fill("");
+    lines[512] = '""""';
+    lines[1024] = "1,2";
+    for (const cast of [true, []] as const) {
+      const session = createEncodeSession(rows, {
+        header: [], cast, cellDelimiter: ",", lineDelimiter: "\r\n",
+      });
+      expect(session.encodeRange(1, 1026, false)).toBe(lines.join("\r\n"));
+      expect(session.encodeRange(1, 1026, true)).toBe(["", ...lines].join("\r\n"));
+    }
+  });
+
 
   test("encode() with cast array and custom cast bound to serialize", () => {
     expect(
