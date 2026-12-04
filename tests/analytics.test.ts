@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import CSV from "../src/index";
+import * as CSV from "../src/index";
 
 const enc = new TextEncoder();
 
@@ -23,8 +23,8 @@ describe("columns projection and layout: 'columns' analytics modes", () => {
     expect(CSV.parse(enc.encode(sampleCSV), opts)).toEqual(expected);
 
     // Stream sync (string & Uint8Array)
-    expect(Array.from(CSV.stream(sampleCSV, opts))).toEqual(expected);
-    expect(Array.from(CSV.stream(enc.encode(sampleCSV), opts))).toEqual(expected);
+    expect(Array.from(CSV.stream.parse(sampleCSV, opts))).toEqual(expected);
+    expect(Array.from(CSV.stream.parse(enc.encode(sampleCSV), opts))).toEqual(expected);
 
     // Stream async (tiny chunks)
     const bytes = enc.encode(sampleCSV);
@@ -34,7 +34,7 @@ describe("columns projection and layout: 'columns' analytics modes", () => {
       }
     }
     const asyncOut: unknown[] = [];
-    for await (const row of CSV.stream(chunkedBytes(), opts)) {
+    for await (const row of CSV.stream.parse(chunkedBytes(), opts)) {
       asyncOut.push(row);
     }
     expect(asyncOut).toEqual(expected);
@@ -52,8 +52,8 @@ describe("columns projection and layout: 'columns' analytics modes", () => {
     const bigCSV = header + bigRows.join("\r\n");
     const bigStr = CSV.parse(bigCSV, opts);
     const bigWasm = CSV.parse(enc.encode(bigCSV), opts);
-    const bigStreamStr = Array.from(CSV.stream(bigCSV, opts));
-    const bigStreamWasm = Array.from(CSV.stream(enc.encode(bigCSV), opts));
+    const bigStreamStr = Array.from(CSV.stream.parse(bigCSV, opts));
+    const bigStreamWasm = Array.from(CSV.stream.parse(enc.encode(bigCSV), opts));
     expect(bigWasm).toEqual(bigStr);
     expect(bigStreamStr).toEqual(bigStr);
     expect(bigStreamWasm).toEqual(bigStr);
@@ -185,5 +185,29 @@ describe("columns projection and layout: 'columns' analytics modes", () => {
     // Header-only input
     expect(CSV.parse("a,b\n", { header: true, layout: "columns" })).toEqual({ a: [], b: [] });
     expect(CSV.parse(enc.encode("a,b\n"), { header: true, layout: "columns" })).toEqual({ a: [], b: [] });
+  });
+
+  test("columnar quoted batch reader handles multi-comma quotes, CRLF boundaries, and late F64 promotion (>12KB)", () => {
+    const lines = ["id,company,score,amount,flag"];
+    for (let i = 0; i < 600; i++) {
+      const company = i % 3 === 0 ? '"Acme, Foo, Bar, Baz LLC"' : '"Plain"';
+      const score = i === 150 ? "N/A" : String(i * 0.5);
+      const amount = String((i % 7 === 0 ? -1 : 1) * (i + 0.25));
+      lines.push(`${i},${company},${score},${amount},${i % 2 === 0}`);
+    }
+    const crlf = lines.join("\r\n") + "\r\n";
+    const opts = { header: true, cast: true, layout: "columns" } as const;
+    const strCols = CSV.parse(crlf, opts);
+    const wasmCols = CSV.parse(enc.encode(crlf), opts);
+
+    expect(strCols.id).toBeInstanceOf(Float64Array);
+    expect(wasmCols.id).toBeInstanceOf(Float64Array);
+    expect(Array.from(wasmCols.id as Float64Array)).toEqual(Array.from(strCols.id as Float64Array));
+    expect(wasmCols.amount).toBeInstanceOf(Float64Array);
+    expect(Array.from(wasmCols.amount as Float64Array)).toEqual(Array.from(strCols.amount as Float64Array));
+    expect(Array.isArray(wasmCols.score)).toBe(true);
+    expect(wasmCols.score).toEqual(strCols.score);
+    expect(wasmCols.company).toEqual(strCols.company);
+    expect(wasmCols.flag).toEqual(strCols.flag);
   });
 });

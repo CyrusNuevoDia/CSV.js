@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { createColumnarEncodeSession, createEncodeSession } from "../src/encoder";
-import CSV from "../src/index";
+import * as CSV from "../src/index";
+import { bytes, parse, stream, stringify } from "../src/index";
+import { detectDelimiter, detectNewline, parseBytes, parseString } from "../src/parse/index";
+import { createColumnarEncodeSession, createEncodeSession } from "../src/stringify";
 
 const fixturesDir = path.join(import.meta.dir, "fixtures", "historical");
 
@@ -16,74 +18,119 @@ function loadHistorical(name: string): { csv: string; json: unknown } {
 const marriageCensus = loadHistorical("marriage_census");
 const worldbank = loadHistorical("worldbank");
 
-describe("CSV v3.6.4 API contract", () => {
-  test("constructor mode detection and invalid input", () => {
-    const parser = new CSV("a,b\n1,2");
-    expect(parser.isParser()).toBe(true);
-    expect(parser.isEncoder()).toBe(false);
+describe("supacsv v1.0 API contract", () => {
+  test("root and subpath exports, default header: true / cast: true, and delimiter/newline options", async () => {
+    expect("CSV" in CSV).toBe(false);
+    expect("forEach" in CSV).toBe(false);
+    expect("encode" in CSV).toBe(false);
 
-    const encoder = new CSV([[1, 2]]);
-    expect(encoder.isParser()).toBe(false);
-    expect(encoder.isEncoder()).toBe(true);
+    // parse defaults to header: true, cast: true
+    expect(parse("a,b\n1,true\n2,false")).toEqual([
+      { a: 1, b: true },
+      { a: 2, b: false },
+    ]);
+    expect(parseString("a,b\n1,2")).toEqual([{ a: 1, b: 2 }]);
+    expect(parseBytes(new TextEncoder().encode("a,b\n1,2"))).toEqual([{ a: 1, b: 2 }]);
+    expect(detectDelimiter("a;b\n1;2")).toBe(";");
+    expect(detectNewline("a,b\r\n1,2")).toBe("\r\n");
 
-    const byteParser = new CSV(new TextEncoder().encode("a,b\n1,2"));
-    expect(byteParser.isParser()).toBe(true);
-    expect(byteParser.isEncoder()).toBe(false);
-
-    expect(() => new CSV(123 as unknown as string)).toThrow("Incompatible format!");
-    expect(() => new CSV(null as unknown as string)).toThrow("Incompatible format!");
-    expect(() => new CSV({} as unknown as string)).toThrow("Incompatible format!");
-  });
-
-  test("wrong mode methods return undefined silently", () => {
-    const parser = new CSV("1,2");
-    expect(parser.encode()).toBeUndefined();
-
-    const encoder = new CSV([[1, 2]]);
-    expect(encoder.parse()).toBeUndefined();
-  });
-
-  test("set() updates options dynamically including aliases", () => {
-    const csv = new CSV("1;2\n3;4", { cast: false });
-    csv.set("delimiter", ";");
-    csv.set("line", "\n");
-    csv.set("cast", true);
-    expect(csv.parse()).toEqual([
+    // delimiter and newline options
+    expect(parse("a|b;;1|2;;3|4", { delimiter: "|", newline: ";;" })).toEqual([
+      { a: 1, b: 2 },
+      { a: 3, b: 4 },
+    ]);
+    expect(parse("1;2\n3;4", { header: false, delimiter: ";", newline: "\n" })).toEqual([
       [1, 2],
       [3, 4],
     ]);
 
-    const enc = new CSV([[1, 2], [3, 4]]);
-    enc.set("cellDelimiter", "|");
-    enc.set("lineDelimiter", "\n");
-    expect(enc.encode()).toBe("1|2\n3|4");
+    // stringify & bytes defaults: header: true for objects/columnar, header: false for arrays
+    expect(stringify([{ a: 1, b: "x" }])).toBe('"a","b"\r\n1,"x"');
+    expect(stringify([{ a: 1, b: "x" }], { header: false })).toBe('1,"x"');
+    expect(stringify([[1, "x"], [2, "y"]])).toBe('1,"x"\r\n2,"y"');
+    expect(stringify({ a: new Float64Array([1, 2]), b: ["x", "y"] })).toBe(
+      '"a","b"\r\n1,"x"\r\n2,"y"'
+    );
+    expect(
+      stringify([[1, 2], [3, 4]], { delimiter: "|", newline: "\n" })
+    ).toBe("1|2\n3|4");
+
+    expect(bytes([{ a: 1, b: "x" }])).toEqual(new TextEncoder().encode('"a","b"\r\n1,"x"'));
+    expect(bytes([[1, 2], [3, 4]], { delimiter: "|", newline: "\n" })).toEqual(
+      new TextEncoder().encode("1|2\n3|4")
+    );
+
+    // stream.parse, stream.stringify, stream.bytes
+    expect([...stream.parse("a,b\n1,2\n3,4")]).toEqual([
+      { a: 1, b: 2 },
+      { a: 3, b: 4 },
+    ]);
+    expect([...stream.stringify([{ a: 1, b: "x" }])].join("")).toBe('"a","b"\r\n1,"x"');
+    expect(Buffer.concat([...stream.bytes([{ a: 1, b: "x" }])]).toString("utf8")).toBe(
+      '"a","b"\r\n1,"x"'
+    );
+
+    async function* asyncObjects() {
+      yield { a: 1, b: "x" };
+      yield { a: 2, b: "y" };
+    }
+    const asyncStrChunks: string[] = [];
+    for await (const chunk of stream.stringify(asyncObjects(), { newline: "\n" })) {
+      asyncStrChunks.push(chunk);
+    }
+    expect(asyncStrChunks.join("")).toBe('"a","b"\n1,"x"\n2,"y"');
+
+    const asyncByteChunks: Uint8Array[] = [];
+    for await (const chunk of stream.bytes(asyncObjects(), { newline: "\n" })) {
+      asyncByteChunks.push(chunk);
+    }
+    expect(Buffer.concat(asyncByteChunks).toString("utf8")).toBe('"a","b"\n1,"x"\n2,"y"');
+  });
+
+  test("invalid inputs throw Incompatible format!", () => {
+    expect(() => parse(123 as unknown as string)).toThrow("Incompatible format!");
+    expect(() => parse(null as unknown as string)).toThrow("Incompatible format!");
+    expect(() => parse({} as unknown as string)).toThrow("Incompatible format!");
+
+    expect(() => stringify(123 as unknown as never)).toThrow("Incompatible format!");
+    expect(() => stringify(null as unknown as never)).toThrow("Incompatible format!");
+    expect(() => stringify({} as unknown as never)).toThrow("Incompatible format!");
+    expect(() => stringify({ a: 123 } as unknown as never)).toThrow("Incompatible format!");
+
+    expect(() => bytes("not-an-array" as unknown as never)).toThrow("Incompatible format!");
+    expect(() => bytes({} as unknown as never)).toThrow("Incompatible format!");
+
+    expect(() => [...stream.parse(123 as unknown as string)]).toThrow("Incompatible format!");
+    expect(() => [...stream.stringify(123 as unknown as never)]).toThrow("Incompatible format!");
+    expect(() => [...stream.bytes({} as unknown as never)]).toThrow("Incompatible format!");
   });
 
   test("parse() returns empty array for empty or whitespace-only input", () => {
-    expect(new CSV("").parse()).toEqual([]);
-    expect(new CSV("   \r\n  ").parse()).toEqual([]);
-    expect(CSV.parse("")).toEqual([]);
-    expect(CSV.parse(new Uint8Array(0))).toEqual([]);
+    expect(parse("")).toEqual([]);
+    expect(parse("   \r\n  ")).toEqual([]);
+    expect(parse("", { header: false })).toEqual([]);
+    expect(parse("   \r\n  ", { header: false })).toEqual([]);
+    expect(parse(new Uint8Array(0))).toEqual([]);
   });
 
   test("parse() edge cases with default autocasting", () => {
-    expect(new CSV('1,2,"3,4"').parse()).toEqual([[1, 2, "3,4"]]);
-    expect(new CSV('1,2,"""3,4"""').parse()).toEqual([[1, 2, '"3,4"']]);
-    expect(new CSV('1,2,"3\n4"').parse()).toEqual([[1, 2, "3\n4"]]);
-    expect(new CSV("1,2,3,4\r\n5,6,7,8\r\n").parse()).toEqual([
+    expect(parse('1,2,"3,4"', { header: false })).toEqual([[1, 2, "3,4"]]);
+    expect(parse('1,2,"""3,4"""', { header: false })).toEqual([[1, 2, '"3,4"']]);
+    expect(parse('1,2,"3\n4"', { header: false })).toEqual([[1, 2, "3\n4"]]);
+    expect(parse("1,2,3,4\r\n5,6,7,8\r\n", { header: false })).toEqual([
       [1, 2, 3, 4],
       [5, 6, 7, 8],
     ]);
   });
 
   test("parse() with header: true and header: string[]", () => {
-    expect(new CSV("name,age\r\nWill,32\r\n", { header: true }).parse()).toEqual([
+    expect(parse("name,age\r\nWill,32\r\n", { header: true })).toEqual([
       { name: "Will", age: 32 },
     ]);
 
     const customHeaderData = "1850,20,0\r\n1850,25,1\r\n";
     expect(
-      CSV.parse(customHeaderData, { header: ["year", "age", "status"] })
+      parse(customHeaderData, { header: ["year", "age", "status"] })
     ).toEqual([
       { year: 1850, age: 20, status: 0 },
       { year: 1850, age: 25, status: 1 },
@@ -93,7 +140,7 @@ describe("CSV v3.6.4 API contract", () => {
   test("parse() with cast arrays and custom cast functions without mutating options", () => {
     const castOpts = ["String", "Number", "String"] as const;
     const castCopy = [...castOpts];
-    const parsed = CSV.parse("name,age,tel\r\nWill,32,001009999\r\n", {
+    const parsed = parse("name,age,tel\r\nWill,32,001009999\r\n", {
       header: true,
       cast: castCopy,
     });
@@ -103,93 +150,78 @@ describe("CSV v3.6.4 API contract", () => {
 
     const customFn = (val: string) => (val === "" ? null : String(val));
     expect(
-      CSV.parse("123,456\r\n,\r\n", { cast: [customFn, "String"] })
+      parse("123,456\r\n,\r\n", { header: false, cast: [customFn, "String"] })
     ).toEqual([
       ["123", "456"],
       [null, ""],
     ]);
 
     // Explicitly check empty cell with Number cast
-    expect(CSV.parse("123,456\r\n,\r\n", { cast: ["String", "Number"] })).toEqual([
+    expect(parse("123,456\r\n,\r\n", { header: false, cast: ["String", "Number"] })).toEqual([
       ["123", 456],
       ["", 0],
     ]);
   });
 
-  test("parse() streaming via .parse(cb), .forEach(cb), and CSV.forEach()", () => {
+  test("stream.parse() supports iterator and callback modes with header: true default and header: false", () => {
     const input = "a,b\n1,2\n3,4";
+
     const rows1: unknown[] = [];
-    const instance = new CSV(input, { header: true });
-    const ret1 = instance.parse((row) => rows1.push(row));
-    expect(ret1).toBe(instance);
+    const ret1 = stream.parse(input, (row) => rows1.push(row));
+    expect(ret1).toBeUndefined();
     expect(rows1).toEqual([
       { a: 1, b: 2 },
       { a: 3, b: 4 },
     ]);
 
     const rows2: unknown[] = [];
-    const ret2 = new CSV(input).forEach((row) => rows2.push(row));
+    stream.parse(input, { header: false }, (row) => rows2.push(row));
     expect(rows2).toEqual([
       ["a", "b"],
       [1, 2],
       [3, 4],
     ]);
-    expect(ret2).toBeInstanceOf(CSV);
 
-    // 2-argument and 3-argument static CSV.forEach
     const rows3: unknown[] = [];
-    CSV.forEach(input, (row) => rows3.push(row));
+    stream.parse(input, { header: true, cast: false }, (row) => rows3.push(row));
     expect(rows3).toEqual([
-      ["a", "b"],
-      [1, 2],
-      [3, 4],
-    ]);
-
-    const rows4: unknown[] = [];
-    CSV.forEach(input, { header: true, cast: false }, (row) => rows4.push(row));
-    expect(rows4).toEqual([
       { a: "1", b: "2" },
       { a: "3", b: "4" },
     ]);
+
+    expect([...stream.parse(input)]).toEqual([
+      { a: 1, b: 2 },
+      { a: 3, b: 4 },
+    ]);
   });
 
-  test("encode() basics, headers, options, and streaming", () => {
-    expect(new CSV([]).encode()).toBe("");
-    expect(CSV.encode([])).toBe("");
+  test("stringify(), bytes(), stream.stringify(), and stream.bytes() basics, headers, and options", () => {
+    expect(stringify([])).toBe("");
+    expect(bytes([])).toEqual(new Uint8Array(0));
 
-    expect(new CSV([[1, 2, "3,4"]], { line: "\n" }).encode()).toBe('1,2,"3,4"');
-    expect(new CSV([[1, 2, '"3,4"']], { line: "\n" }).encode()).toBe('1,2,"""3,4"""');
-    expect(new CSV([[1, 2, "3\n4"]], { line: "\n" }).encode()).toBe('1,2,"3\n4"');
+    expect(stringify([[1, 2, "3,4"]], { newline: "\n" })).toBe('1,2,"3,4"');
+    expect(stringify([[1, 2, '"3,4"']], { newline: "\n" })).toBe('1,2,"""3,4"""');
+    expect(stringify([[1, 2, "3\n4"]], { newline: "\n" })).toBe('1,2,"3\n4"');
 
-    expect(new CSV([[1, 2, 3, 4], [5, 6, 7, 8]]).encode()).toBe("1,2,3,4\r\n5,6,7,8");
-    expect(new CSV([{ name: "Will", age: 32 }], { header: true }).encode()).toBe(
-      '"name","age"\r\n"Will",32'
-    );
+    expect(stringify([[1, 2, 3, 4], [5, 6, 7, 8]])).toBe("1,2,3,4\r\n5,6,7,8");
+    expect(stringify([{ name: "Will", age: 32 }])).toBe('"name","age"\r\n"Will",32');
     expect(
-      CSV.encode([[1, 2]], { header: ["colA", "colB"], delimiter: "|", lineDelimiter: "\n" })
+      stringify([[1, 2]], { header: ["colA", "colB"], delimiter: "|", newline: "\n" })
     ).toBe('"colA"|"colB"\n1|2');
 
     // Mixed column types across rows (fixes v3.6.4 row-0 type lock bug)
     expect(
-      CSV.encode([
+      stringify([
         [null, 1, true],
         ["a,b", null, "yes"],
       ])
     ).toBe(',1,true\r\n"a,b",,"yes"');
 
-    // Streaming encode with index
-    const lines: Array<[string, number]> = [];
-    const enc = new CSV([[1, "a"], [2, "b"]]);
-    const ret = enc.forEach((line, idx) => lines.push([line as string, idx]));
-    expect(ret).toBe(enc);
-    expect(lines).toEqual([
-      ['1,"a"', 0],
-      ['2,"b"', 1],
-    ]);
-
-    const staticLines: unknown[] = [];
-    CSV.forEach([{ x: 1 }, { x: 2 }], { header: true }, (line) => staticLines.push(line));
-    expect(staticLines).toEqual(['"x"', "1", "2"]);
+    // Streaming stringify and bytes
+    expect([...stream.stringify([[1, "a"], [2, "b"]])].join("")).toBe('1,"a"\r\n2,"b"');
+    expect(Buffer.concat([...stream.bytes([{ x: 1 }, { x: 2 }])]).toString("utf8")).toBe(
+      '"x"\r\n1\r\n2'
+    );
   });
 
   test("range encoders preserve exact numeric spellings after the data changes", () => {
@@ -221,16 +253,14 @@ describe("CSV v3.6.4 API contract", () => {
   test("sampled quoted strings preserve adjacent quotes, Unicode, and late type changes", () => {
     const values: unknown[] = Array(80).fill('a"b');
     values.splice(1, 7, '"', 'a""b', '"""', '💎"\nend', null, 3, '');
-    const options = { header: ['a"b'], cellDelimiter: "\t", lineDelimiter: "\n" };
+    const options = { header: ['a"b'], delimiter: "\t", newline: "\n" };
     const rows = values.map((value) => [value]);
     const expected = [
       '"a""b"', '"a""b"', '""""', '"a""""b"', '"'.repeat(8), '"💎""\nend"', '', '3', '""',
       ...Array<string>(72).fill('"a""b"'),
     ];
-    expect(CSV.encode(rows, options)).toBe(expected.join("\n"));
-    const lines: string[] = [];
-    new CSV(rows, options).encode((line) => lines.push(line));
-    expect(lines).toEqual(expected);
+    expect(stringify(rows, options)).toBe(expected.join("\n"));
+    expect([...stream.stringify(rows, options)].join("")).toBe(expected.join("\n"));
   });
 
   test("flag columns preserve unsampled values and custom delimiters", () => {
@@ -266,66 +296,65 @@ describe("CSV v3.6.4 API contract", () => {
     }
   });
 
-
-  test("encode() with cast array and custom cast bound to serialize", () => {
+  test("stringify() with cast array and custom cast bound to serialize", () => {
     expect(
-      new CSV(
+      stringify(
         [
           ["123", null],
           [null, "456"],
         ],
         { cast: ["String", "Primitive"] }
-      ).encode()
+      )
     ).toBe('"123",\r\n"null",456');
 
     const customFunc = function (this: { string: (v: unknown) => string }, val: unknown) {
       return val === null ? "" : this.string(val);
     };
     expect(
-      new CSV(
+      stringify(
         [
           ["123", null],
           [null, "456"],
         ],
         { cast: [customFunc, customFunc] }
-      ).encode()
+      )
     ).toBe('"123",\r\n,"456"');
   });
 
-  test("historical datasets: marriage_census & worldbank parse and encode match exactly", () => {
-    expect(CSV.parse(marriageCensus.csv, { header: true })).toEqual(
+  test("historical datasets: marriage_census & worldbank parse and stringify match exactly", () => {
+    expect(parse(marriageCensus.csv, { header: true })).toEqual(
       marriageCensus.json as Record<string, unknown>[]
     );
     expect(
-      CSV.encode(marriageCensus.json as Record<string, unknown>[], {
+      stringify(marriageCensus.json as Record<string, unknown>[], {
         header: true,
-        lineDelimiter: "\n",
+        newline: "\n",
       })
     ).toBe(marriageCensus.csv);
 
-    expect(CSV.parse(worldbank.csv, { header: true })).toEqual(
+    expect(parse(worldbank.csv, { header: true })).toEqual(
       worldbank.json as Record<string, unknown>[]
     );
     expect(
-      CSV.encode(worldbank.json as Record<string, unknown>[], {
+      stringify(worldbank.json as Record<string, unknown>[], {
         header: true,
-        lineDelimiter: "\n",
+        newline: "\n",
       })
     ).toBe(worldbank.csv);
   });
 
-  test("encode() with explicit header array respects key list and order across heterogeneous objects (#40)", () => {
+  test("stringify() with explicit header array respects key list and order across heterogeneous objects (#40)", () => {
     expect(
-      new CSV([{ a: 1, b: 2 }, { a: 1, b: 2, c: 3 }], {
+      stringify([{ a: 1, b: 2 }, { a: 1, b: 2, c: 3 }], {
         header: ["a", "b", "c"],
-      }).encode()
+      })
     ).toBe('"a","b","c"\r\n1,2,\r\n1,2,3');
 
     expect(
-      new CSV([{ b: 2, a: 1 }, { c: 3, a: 4, b: 5 }], {
+      stringify([{ b: 2, a: 1 }, { c: 3, a: 4, b: 5 }], {
         header: ["a", "b", "c"],
-        lineDelimiter: "\n",
-      }).encode()
+        newline: "\n",
+      })
     ).toBe('"a","b","c"\n1,2,\n4,5,3');
   });
 
@@ -343,13 +372,13 @@ describe("CSV v3.6.4 API contract", () => {
       },
     ];
 
-    expect(CSV.parse(line, { header: true })).toEqual(expected);
-    expect(CSV.parse(new TextEncoder().encode(line), { header: true })).toEqual(expected);
+    expect(parse(line, { header: true })).toEqual(expected);
+    expect(parse(new TextEncoder().encode(line), { header: true })).toEqual(expected);
 
     // Also test >= 8 KB WASM SIMD path
     const big = "id,maxSafe,unsafePos,unsafeNeg,floatVal\r\n" +
       "110101199001011234,9007199254740991,9007199254740992,-9007199254740992,1.5e20\r\n".repeat(200);
-    const bigRows = CSV.parse(new TextEncoder().encode(big), { header: true }) as Record<string, unknown>[];
+    const bigRows = parse(new TextEncoder().encode(big), { header: true }) as Record<string, unknown>[];
     expect(bigRows.length).toBe(200);
     expect(bigRows[0]).toEqual(expected[0]);
     expect(bigRows[199]).toEqual(expected[0]);
@@ -364,7 +393,7 @@ describe("CSV v3.6.4 API contract", () => {
       "2,bob,20\r\n" +
       "3,carol,30\r\n" +
       "4,dave,40\r\n";
-    const bytes = new TextEncoder().encode(preamble);
+    const inputBytes = new TextEncoder().encode(preamble);
 
     const expectedAll = [
       { id: 1, name: "alice", val: 10 },
@@ -375,18 +404,18 @@ describe("CSV v3.6.4 API contract", () => {
     const expectedTwo = expectedAll.slice(0, 2);
 
     // String & Uint8Array parse
-    expect(CSV.parse(preamble, { header: true, skip: 2 })).toEqual(expectedAll);
-    expect(CSV.parse(bytes, { header: true, skip: 2 })).toEqual(expectedAll);
-    expect(CSV.parse(preamble, { header: true, skip: 2, limit: 2 })).toEqual(expectedTwo);
-    expect(CSV.parse(bytes, { header: true, skip: 2, limit: 2 })).toEqual(expectedTwo);
+    expect(parse(preamble, { header: true, skip: 2 })).toEqual(expectedAll);
+    expect(parse(inputBytes, { header: true, skip: 2 })).toEqual(expectedAll);
+    expect(parse(preamble, { header: true, skip: 2, limit: 2 })).toEqual(expectedTwo);
+    expect(parse(inputBytes, { header: true, skip: 2, limit: 2 })).toEqual(expectedTwo);
 
     // limit: 0 and skip past EOF
-    expect(CSV.parse(preamble, { header: true, skip: 2, limit: 0 })).toEqual([]);
-    expect(CSV.parse(preamble, { header: true, skip: 99 })).toEqual([]);
-    expect(CSV.parse(bytes, { header: true, skip: 99 })).toEqual([]);
+    expect(parse(preamble, { header: true, skip: 2, limit: 0 })).toEqual([]);
+    expect(parse(preamble, { header: true, skip: 99 })).toEqual([]);
+    expect(parse(inputBytes, { header: true, skip: 99 })).toEqual([]);
 
     // Columnar layout with skip + limit
-    const cols = CSV.parse(preamble, {
+    const cols = parse(preamble, {
       header: true,
       skip: 2,
       limit: 2,
@@ -397,8 +426,8 @@ describe("CSV v3.6.4 API contract", () => {
 
     // Sync stream (split into tiny 5-byte chunks across CRLF & multiline quotes)
     const tinyByteChunks: Uint8Array[] = [];
-    for (let i = 0; i < bytes.length; i += 5) tinyByteChunks.push(bytes.subarray(i, i + 5));
-    expect(Array.from(CSV.stream(tinyByteChunks, { header: true, skip: 2, limit: 2 }))).toEqual(
+    for (let i = 0; i < inputBytes.length; i += 5) tinyByteChunks.push(inputBytes.subarray(i, i + 5));
+    expect(Array.from(stream.parse(tinyByteChunks, { header: true, skip: 2, limit: 2 }))).toEqual(
       expectedTwo
     );
 
@@ -408,7 +437,7 @@ describe("CSV v3.6.4 API contract", () => {
     const rs = new ReadableStream<Uint8Array>({
       pull(controller) {
         if (pulls === 0) {
-          controller.enqueue(bytes);
+          controller.enqueue(inputBytes);
         } else {
           controller.enqueue(new TextEncoder().encode("5,eve,50\r\n".repeat(100)));
         }
@@ -419,7 +448,7 @@ describe("CSV v3.6.4 API contract", () => {
       },
     });
     const asyncOut: unknown[] = [];
-    for await (const row of CSV.stream(rs, { header: true, skip: 2, limit: 2 })) {
+    for await (const row of stream.parse(rs, { header: true, skip: 2, limit: 2 })) {
       asyncOut.push(row);
     }
     expect(asyncOut).toEqual(expectedTwo);

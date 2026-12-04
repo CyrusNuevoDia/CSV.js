@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { encode, parse, stream, terminateWorker } from "../src/client";
-import { CSV } from "../src/index";
+import { bytes as encodeBytes, parse, stream, stringify, terminateWorker } from "../src/client";
+import * as CSV from "../src/index";
 
-const WORKER_URL = new URL("../src/client-worker.ts", import.meta.url);
+const WORKER_URL = new URL("../src/client/worker.ts", import.meta.url);
 
 const SAMPLE_CSV = [
   "id,name,score,active,notes",
@@ -46,9 +46,9 @@ describe("client parse & stream inputs", () => {
     ["\r", "a,b,c\r1,2,3\r\"x,y\",q,z\r", "rows"],
     ['"', 'a,b\ntext"before,data\nrow,"x"tail\n', "rows"],
     ["\n", "a,b,c\n1,2,3\n\"x,y\",q,z\n", "columns"],
-  ] as const)("preserves byte parsing with %j as the cell delimiter", async (cellDelimiter, record, layout) => {
+  ] as const)("preserves byte parsing with %j as the delimiter", async (delimiter, record, layout) => {
     const bytes = new TextEncoder().encode(record.repeat(Math.ceil(9000 / record.length)));
-    const options = { cellDelimiter, layout, cast: false };
+    const options = { delimiter, layout, header: false as const, cast: false };
     const actual = await parse(new Blob([bytes]), options);
     const expected = CSV.parse(bytes, options);
     expect(actual.length).toBe(expected.length);
@@ -80,7 +80,7 @@ describe("client parse & stream inputs", () => {
     let count = 0;
     let last: unknown;
     try {
-      await client.stream(new Blob([bytes]), options, row => {
+      await client.stream.parse(new Blob([bytes]), options, row => {
         if (count++ === 0) header[0] = "changed";
         last = row;
       });
@@ -99,14 +99,14 @@ describe("client parse & stream inputs", () => {
 
     for (const input of [SAMPLE_CSV, bytes, blob, file]) {
       const iterRows: unknown[] = [];
-      for await (const row of stream(input, { header: true, worker: false })) {
+      for await (const row of stream.parse(input, { header: true, worker: false })) {
         iterRows.push(row);
       }
       expect(iterRows).toEqual(expected);
 
       const cbRows: unknown[] = [];
       const cbIndices: number[] = [];
-      await stream(input, { header: true, worker: false }, (row, idx) => {
+      await stream.parse(input, { header: true, worker: false }, (row, idx) => {
         cbRows.push(row);
         cbIndices.push(idx);
       });
@@ -116,7 +116,7 @@ describe("client parse & stream inputs", () => {
 
     // Callback-only overload (no options)
     const noOptsRows: unknown[] = [];
-    await stream(SAMPLE_CSV, (row) => {
+    await stream.parse(SAMPLE_CSV, (row) => {
       noOptsRows.push(row);
     });
     expect(noOptsRows).toEqual(CSV.parse(SAMPLE_CSV));
@@ -124,7 +124,7 @@ describe("client parse & stream inputs", () => {
 
   test("exact parity with CSV.parse on quoted/unquoted CSV and TSV in worker mode", async () => {
     const expectedCSV = CSV.parse(SAMPLE_CSV, { header: true });
-    const expectedCSVArrays = CSV.parse(SAMPLE_CSV);
+    const expectedCSVArrays = CSV.parse(SAMPLE_CSV, { header: false });
     const expectedTSV = CSV.parse(SAMPLE_TSV, { header: true });
 
     const csvFile = new File([SAMPLE_CSV], "sample.csv", { type: "text/csv" });
@@ -134,7 +134,7 @@ describe("client parse & stream inputs", () => {
       await parse(csvFile, { header: true, worker: true, workerUrl: WORKER_URL })
     ).toEqual(expectedCSV);
     expect(
-      await parse(SAMPLE_CSV, { worker: true, workerUrl: WORKER_URL })
+      await parse(SAMPLE_CSV, { header: false, worker: true, workerUrl: WORKER_URL })
     ).toEqual(expectedCSVArrays);
     expect(
       await parse(tsvBytes, { header: true, worker: true, workerUrl: WORKER_URL })
@@ -283,7 +283,7 @@ describe("worker streaming, lifecycle, and AbortSignal", () => {
     const expected = CSV.parse(csv, { header: true });
 
     const streamed: unknown[] = [];
-    for await (const row of stream(csv, {
+    for await (const row of stream.parse(csv, {
       header: true,
       worker: true,
       workerUrl: WORKER_URL,
@@ -296,7 +296,7 @@ describe("worker streaming, lifecycle, and AbortSignal", () => {
 
     // Early break
     const partial: unknown[] = [];
-    for await (const row of stream(csv, {
+    for await (const row of stream.parse(csv, {
       header: true,
       worker: true,
       workerUrl: WORKER_URL,
@@ -309,7 +309,7 @@ describe("worker streaming, lifecycle, and AbortSignal", () => {
 
     // Callback mode over worker
     let count = 0;
-    await stream(
+    await stream.parse(
       new Blob([csv]),
       { header: true, worker: true, workerUrl: WORKER_URL },
       (_row, idx) => {
@@ -476,9 +476,9 @@ describe("multi-worker File.slice() pool", () => {
     expect(parsedU8[expectedRaw.length - 1]).toEqual(expectedRaw[expectedRaw.length - 1]);
     expect(bytes.byteLength).toBeGreaterThan(3 * 1024 * 1024);
 
-    // Parallel ordered stream() on File
+    // Parallel ordered stream.parse() on File
     const streamed: Record<string, unknown>[] = [];
-    for await (const row of stream<Record<string, unknown>>(file, {
+    for await (const row of stream.parse<Record<string, unknown>>(file, {
       header: true,
       cast: true,
       worker: "auto",
@@ -513,7 +513,7 @@ describe("multi-worker File.slice() pool", () => {
     expect(parsed[expected.length - 1]).toEqual(expected[expected.length - 1]);
 
     const streamed: Record<string, unknown>[] = [];
-    for await (const row of stream<Record<string, unknown>>(blob, {
+    for await (const row of stream.parse<Record<string, unknown>>(blob, {
       header: true,
       cast: true,
       worker: "auto",
@@ -660,7 +660,7 @@ describe("client worker transport regressions", () => {
     const record = "one,two,three,4,5,6,seven,eight,nine,10";
     const file = new Blob([(record + "\n").repeat(count)]);
     let received = 0;
-    for await (const row of stream(file, { ...worker, cast: false, idleTimeoutMs: 0 })) {
+    for await (const row of stream.parse<string[]>(file, { ...worker, header: false, cast: false, idleTimeoutMs: 0 })) {
       received++;
       if (received === 1) await Bun.sleep(120);
       if (received === count) expect(row.join(",")).toBe(record);
@@ -672,7 +672,7 @@ describe("client worker transport regressions", () => {
     const file = new Blob([generateLargeCSV(4 * 1024 * 1024)]);
     const signal = new AbortController();
     let received = 0;
-    await expect(stream(file, { ...worker, signal: signal.signal }, () => {
+    await expect(stream.parse(file, { ...worker, signal: signal.signal }, () => {
       if (++received === 3) signal.abort();
     })).rejects.toMatchObject({ name: "AbortError" });
     expect(received).toBe(3);
@@ -689,7 +689,7 @@ describe("client worker transport regressions", () => {
 
     const failure = new Error("consumer stopped");
     received = 0;
-    await expect(stream(file, { workerUrl: WORKER_URL }, () => {
+    await expect(stream.parse(file, { workerUrl: WORKER_URL }, () => {
       if (++received === 3) throw failure;
     })).rejects.toBe(failure);
     expect(received).toBe(3);
@@ -736,7 +736,7 @@ describe("client worker transport regressions", () => {
     const columns = { ...core, layout: "columns" } as const;
     expect<unknown>(await parse(file, { ...worker, ...columns })).toEqual(CSV.parse(bytes, columns));
     const streamed: unknown[] = [];
-    await stream(file, { ...worker, ...core }, row => streamed.push(row));
+    await stream.parse(file, { ...worker, ...core }, row => streamed.push(row));
     expect(streamed).toEqual(expected);
   });
 
@@ -745,10 +745,10 @@ describe("client worker transport regressions", () => {
     const expected = CSV.parse(bytes, { cast: false });
     for (const options of [{ worker: false } as const, worker]) {
       const received: unknown[] = [];
-      await stream(new Blob([bytes]), { ...options, cast: false }, row => received.push(row));
+      await stream.parse(new Blob([bytes]), { ...options, cast: false }, row => received.push(row));
       expect(received).toEqual(expected);
       const iterated: unknown[] = [];
-      for await (const row of stream(bytes, { ...options, cast: false })) iterated.push(row);
+      for await (const row of stream.parse(bytes, { ...options, cast: false })) iterated.push(row);
       expect(iterated).toEqual(expected);
     }
   });
@@ -756,10 +756,10 @@ describe("client worker transport regressions", () => {
   test("custom byte separators retain field BOM and skip semantics across streamed chunks", async () => {
     const input = new TextEncoder().encode("ignore||a@@b||" + '1@@"\uFEFFé||note"||'.repeat(8_000));
     for (const options of [{ worker: false } as const, worker]) {
-      const core = { header: true, cast: false, cellDelimiter: "@@", lineDelimiter: "||", skip: 1 } as const;
+      const core = { header: true, cast: false, delimiter: "@@", newline: "||", skip: 1 } as const;
       const expected = CSV.parse(input, core);
       const rows: unknown[] = [];
-      await stream(new Blob([input]), { ...options, ...core }, (row) => rows.push(row));
+      await stream.parse(new Blob([input]), { ...options, ...core }, (row) => rows.push(row));
       expect(rows).toEqual(expected);
     }
   });
@@ -773,71 +773,96 @@ describe("client worker transport regressions", () => {
     const columns = { ...core, layout: "columns" } as const;
     expect<unknown>(await parse(input, { ...columns, ...worker })).toEqual(CSV.parse(bytes, columns));
     const rows: unknown[] = [];
-    await stream(input, { ...core, ...worker }, row => rows.push(row));
+    await stream.parse(input, { ...core, ...worker }, row => rows.push(row));
     expect(rows).toEqual(expected);
   });
 
   test("singleton workers detect delimiters from the same bytes as CSV.parse", async () => {
     const data = new TextEncoder().encode("é".repeat(5_000) + ";b\n" + "x;y\n".repeat(15_000));
-    const expected = CSV.parse(data, { cast: false });
-    expect(await parse(data, { ...worker, cast: false })).toEqual(expected);
+    const expected = CSV.parse(data, { header: true, cast: false });
+    expect(await parse(data, { ...worker, header: true, cast: false })).toEqual(expected);
     const rows: unknown[] = [];
-    await stream(data, { ...worker, cast: false }, row => rows.push(row));
+    await stream.parse(data, { ...worker, header: true, cast: false }, row => rows.push(row));
     expect(rows).toEqual(expected);
   });
 });
 
-describe("client encode() returning Promise<Blob>", () => {
-  test("encodes arrays of objects and arrays with exact CSV.encode parity and MIME types", async () => {
+async function encodeToBytes(
+  data: Parameters<typeof encodeBytes>[0],
+  options?: Parameters<typeof encodeBytes>[1]
+): Promise<Uint8Array> {
+  return encodeBytes(data, options);
+}
+
+describe("client stringify, bytes, stream.stringify, and stream.bytes", () => {
+  test("encodes arrays of objects and arrays with exact CSV.stringify / CSV.bytes parity", async () => {
     const objects = [
       { id: 1, name: 'Alice "A"', score: 98.5, active: true, notes: null },
       { id: 2, name: "Bob, Jr.", score: 42, active: false, notes: "line1\nline2" },
       { id: 3, name: "日本語", score: 0, active: true, notes: "plain" },
     ];
-    const expectedCsv = CSV.encode(objects, { header: true, lineDelimiter: "\n" });
-    const expectedTsv = CSV.encode(objects, {
+    const expectedCsv = CSV.stringify(objects, { header: true, newline: "\n" });
+    const expectedTsv = CSV.stringify(objects, {
       header: true,
-      cellDelimiter: "\t",
-      lineDelimiter: "\n",
+      delimiter: "\t",
+      newline: "\n",
     });
 
     for (const workerMode of [false, "auto", true] as const) {
-      const csvBlob = await encode(objects, {
+      const csvText = await stringify(objects, {
         header: true,
-        lineDelimiter: "\n",
+        newline: "\n",
         worker: workerMode,
         workerUrl: WORKER_URL,
       });
-      expect(csvBlob).toBeInstanceOf(Blob);
-      expect(csvBlob.type).toBe("text/csv;charset=utf-8");
-      expect(await csvBlob.text()).toBe(expectedCsv);
+      expect(csvText).toBe(expectedCsv);
 
-      const tsvBlob = await encode(objects, {
+      const csvBytes = await encodeBytes(objects, {
         header: true,
-        cellDelimiter: "\t",
-        lineDelimiter: "\n",
+        newline: "\n",
         worker: workerMode,
         workerUrl: WORKER_URL,
       });
-      expect(tsvBlob.type).toBe("text/tab-separated-values;charset=utf-8");
-      expect(await tsvBlob.text()).toBe(expectedTsv);
+      expect(csvBytes).toEqual(new TextEncoder().encode(expectedCsv));
+
+      const tsvText = await stringify(objects, {
+        header: true,
+        delimiter: "\t",
+        newline: "\n",
+        worker: workerMode,
+        workerUrl: WORKER_URL,
+      });
+      expect(tsvText).toBe(expectedTsv);
+
+      const streamedText = (
+        await Array.fromAsync(
+          stream.stringify(objects, {
+            header: true,
+            delimiter: "\t",
+            newline: "\n",
+            worker: workerMode,
+            workerUrl: WORKER_URL,
+          })
+        )
+      ).join("");
+      expect(streamedText).toBe(expectedTsv);
     }
 
     const arrays = [
       [1, 'a"b', true, null],
       [2, "c,d", false, 3.14],
     ];
-    const expectedArr = CSV.encode(arrays, { header: ["id", "val", "flag", "num"] });
-    const arrBlob = await encode(arrays, {
+    const expectedArr = CSV.stringify(arrays, { header: ["id", "val", "flag", "num"] });
+    const arrStr = await stringify(arrays, {
       header: ["id", "val", "flag", "num"],
       worker: true,
       workerUrl: WORKER_URL,
     });
-    expect(await arrBlob.text()).toBe(expectedArr);
+    expect(arrStr).toBe(expectedArr);
 
-    const emptyBlob = await encode([], { header: true });
-    expect(emptyBlob.size).toBe(0);
-    expect(emptyBlob.type).toBe("text/csv;charset=utf-8");
+    const emptyBytes = await encodeBytes([], { header: true });
+    expect(emptyBytes.byteLength).toBe(0);
+    expect(await stringify([], { header: true })).toBe("");
   });
 
   test("encodes multi-chunk (>5000 rows) arrays with exact parity across worker pool and time-sliced main thread", async () => {
@@ -846,23 +871,34 @@ describe("client encode() returning Promise<Blob>", () => {
         ? { id: i, name: `User "${i}"`, city: "San Francisco", active: i % 3 === 0 }
         : { active: i % 3 === 0, city: "New, York", name: `User ${i}`, id: i }
     );
-    const expected = CSV.encode(rows, { header: true, lineDelimiter: "\n" });
+    const expected = CSV.stringify(rows, { header: true, newline: "\n" });
 
-    const blobAuto = await encode(rows, {
+    const strAuto = await stringify(rows, {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: "auto",
       workerUrl: WORKER_URL,
     });
-    expect(blobAuto.type).toBe("text/csv;charset=utf-8");
-    expect(await blobAuto.text()).toBe(expected);
+    expect(strAuto).toBe(expected);
 
-    const blobMain = await encode(rows, {
+    const bytesMain = await encodeBytes(rows, {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: false,
     });
-    expect(await blobMain.text()).toBe(expected);
+    expect(new TextDecoder().decode(bytesMain)).toBe(expected);
+
+    const streamBlob = new Blob(
+      (await Array.fromAsync(
+        stream.bytes(rows, {
+          header: true,
+          newline: "\n",
+          worker: "auto",
+          workerUrl: WORKER_URL,
+        })
+      )) as Uint8Array<ArrayBuffer>[]
+    );
+    expect(await streamBlob.text()).toBe(expected);
   });
 
   test("encodes sync Iterable and AsyncIterable inputs in both main-thread and worker modes", async () => {
@@ -871,7 +907,7 @@ describe("client encode() returning Promise<Blob>", () => {
       label: i % 10 === 0 ? `quoted "val" ${i}` : `val-${i}`,
       ok: i % 2 === 0,
     }));
-    const expected = CSV.encode(rows, { header: true, lineDelimiter: "\n" });
+    const expected = CSV.stringify(rows, { header: true, newline: "\n" });
 
     function* syncGen() {
       for (const r of rows) yield r;
@@ -880,39 +916,50 @@ describe("client encode() returning Promise<Blob>", () => {
       for (const r of rows) yield r;
     }
 
-    const syncMain = await encode(syncGen(), { header: true, lineDelimiter: "\n", worker: false });
-    expect(await syncMain.text()).toBe(expected);
+    const syncMain = await stringify(syncGen(), { header: true, newline: "\n", worker: false });
+    expect(syncMain).toBe(expected);
 
-    const syncWorker = await encode(syncGen(), {
+    const syncWorker = await encodeBytes(syncGen(), {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: true,
       workerUrl: WORKER_URL,
     });
-    expect(await syncWorker.text()).toBe(expected);
+    expect(new TextDecoder().decode(syncWorker)).toBe(expected);
 
-    const asyncMain = await encode(asyncGen(), { header: true, lineDelimiter: "\n", worker: false });
-    expect(await asyncMain.text()).toBe(expected);
+    const asyncMain = await stringify(asyncGen(), { header: true, newline: "\n", worker: false });
+    expect(asyncMain).toBe(expected);
 
-    const asyncWorker = await encode(asyncGen(), {
+    const asyncWorker = await stringify(asyncGen(), {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: true,
       workerUrl: WORKER_URL,
     });
-    expect(await asyncWorker.text()).toBe(expected);
+    expect(asyncWorker).toBe(expected);
+
+    const streamedAsyncStr = (
+      await Array.fromAsync(
+        stream.stringify(asyncGen(), {
+          header: true,
+          newline: "\n",
+          worker: true,
+          workerUrl: WORKER_URL,
+        })
+      )
+    ).join("");
+    expect(streamedAsyncStr).toBe(expected);
 
     async function* emptyAsync() {
       // yields nothing
     }
-    const emptyRes = await encode(emptyAsync(), {
+    const emptyRes = await encodeBytes(emptyAsync(), {
       header: true,
       delimiter: "\t",
       worker: true,
       workerUrl: WORKER_URL,
     });
-    expect(emptyRes.size).toBe(0);
-    expect(emptyRes.type).toBe("text/tab-separated-values;charset=utf-8");
+    expect(emptyRes.byteLength).toBe(0);
   });
 
   test("handles custom cast functions, AbortSignal, strict worker errors, and invalid input", async () => {
@@ -921,39 +968,39 @@ describe("client encode() returning Promise<Blob>", () => {
       { id: 2, name: "bob" },
     ];
     const castOpt = ["Primitive", (v: unknown) => `"${String(v).toUpperCase()}"`] as const;
-    const expected = CSV.encode(rows, { header: true, cast: castOpt, lineDelimiter: "\n" });
+    const expected = CSV.stringify(rows, { header: true, cast: castOpt, newline: "\n" });
 
     // auto falls back cleanly to main thread when cast has functions
-    const autoBlob = await encode(rows, {
+    const autoText = await stringify(rows, {
       header: true,
       cast: castOpt,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: "auto",
       workerUrl: WORKER_URL,
     });
-    expect(await autoBlob.text()).toBe(expected);
+    expect(autoText).toBe(expected);
 
     // worker: true throws on custom cast function
     await expect(
-      encode(rows, { header: true, cast: castOpt, worker: true, workerUrl: WORKER_URL })
+      encodeBytes(rows, { header: true, cast: castOpt, worker: true, workerUrl: WORKER_URL })
     ).rejects.toThrow("Custom cast functions cannot be used with worker: true");
 
     // AbortSignal rejects already-aborted requests
     const preAborted = new AbortController();
     preAborted.abort();
-    await expect(encode(rows, { signal: preAborted.signal })).rejects.toMatchObject({
+    await expect(encodeBytes(rows, { signal: preAborted.signal })).rejects.toMatchObject({
       name: "AbortError",
     });
 
     // Invalid input throws Incompatible format!
-    await expect(encode("not-an-array" as unknown as never)).rejects.toThrow(
+    await expect(stringify("not-an-array" as unknown as never)).rejects.toThrow(
       "Incompatible format!"
     );
-    await expect(encode({} as unknown as never)).rejects.toThrow("Incompatible format!");
-    await expect(encode({ a: 123 } as unknown as never)).rejects.toThrow("Incompatible format!");
+    await expect(encodeBytes({} as unknown as never)).rejects.toThrow("Incompatible format!");
+    await expect(encodeBytes({ a: 123 } as unknown as never)).rejects.toThrow("Incompatible format!");
   });
 
-  test("encodes CSVColumnarResult with 100% byte-for-byte parity across core CSV.encode, main-thread, and worker pool", async () => {
+  test("encodes CSVColumnarResult with 100% byte-for-byte parity across core CSV.stringify, main-thread, and worker pool", async () => {
     const rowCount = 6500;
     const rows = Array.from({ length: rowCount }, (_, i) => ({
       id: i,
@@ -963,57 +1010,55 @@ describe("client encode() returning Promise<Blob>", () => {
       note: i % 17 === 0 ? null : `row\n${i}`,
     }));
 
-    const expected = CSV.encode(rows, { header: true, lineDelimiter: "\n" });
+    const expected = CSV.stringify(rows, { header: true, newline: "\n" });
     const columnar = CSV.parse(expected, { header: true, cast: true, layout: "columns" });
     expect(columnar.id).toBeInstanceOf(Float64Array);
     expect(columnar.price).toBeInstanceOf(Float64Array);
 
-    // Core CSV.encode(columnar) exact parity (including round-trip + explicit header reorder + callback)
+    // Core CSV.stringify(columnar) exact parity (including round-trip + explicit header reorder + stream)
     const rowsFromRoundTrip = CSV.parse<Record<string, unknown>>(expected, {
       header: true,
       cast: true,
     });
-    const expectedFromParsed = CSV.encode(rowsFromRoundTrip, { header: true, lineDelimiter: "\n" });
-    expect(CSV.encode(columnar, { header: true, lineDelimiter: "\n" })).toBe(expectedFromParsed);
+    const expectedFromParsed = CSV.stringify(rowsFromRoundTrip, { header: true, newline: "\n" });
+    expect(CSV.stringify(columnar, { header: true, newline: "\n" })).toBe(expectedFromParsed);
 
-    const reorderedExpected = CSV.encode(rowsFromRoundTrip, {
+    const reorderedExpected = CSV.stringify(rowsFromRoundTrip, {
       header: ["category", "price", "id"],
-      lineDelimiter: "\n",
+      newline: "\n",
     });
     expect(
-      CSV.encode(columnar, { header: ["category", "price", "id"], lineDelimiter: "\n" })
+      CSV.stringify(columnar, { header: ["category", "price", "id"], newline: "\n" })
     ).toBe(reorderedExpected);
 
-    const streamedLines: string[] = [];
-    new CSV(columnar, { header: true, lineDelimiter: "\n" }).forEach((line: string) => {
-      streamedLines.push(line);
-    });
-    expect(streamedLines.join("\n")).toBe(expectedFromParsed);
+    expect([...CSV.stream.stringify(columnar, { header: true, newline: "\n" })].join("")).toBe(
+      expectedFromParsed
+    );
 
-    // Client encode() main-thread time-sliced
-    const blobMain = await encode(columnar, {
+    // Client stringify() main-thread time-sliced
+    const textMain = await stringify(columnar, {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: false,
     });
-    expect(await blobMain.text()).toBe(expectedFromParsed);
+    expect(textMain).toBe(expectedFromParsed);
 
-    // Client encode() multi-worker pool (zero-copy Float64Array transfer)
-    const blobWorker = await encode(columnar, {
+    // Client bytes() multi-worker pool (zero-copy Float64Array transfer)
+    const bytesWorker = await encodeBytes(columnar, {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: true,
       workerUrl: WORKER_URL,
     });
-    expect(await blobWorker.text()).toBe(expectedFromParsed);
+    expect(new TextDecoder().decode(bytesWorker)).toBe(expectedFromParsed);
 
     // Caller Float64Array buffers must NOT be detached after worker transfer
     expect((columnar.id as Float64Array).byteLength).toBe(rowCount * 8);
     expect((columnar.id as Float64Array)[rowCount - 1]).toBe(rowCount - 1);
 
-    // Empty columnar object with empty arrays returns empty Blob
-    const emptyColBlob = await encode({ a: new Float64Array(0), b: [] }, { header: true });
-    expect(emptyColBlob.size).toBe(0);
+    // Empty columnar object with empty arrays returns empty output
+    const emptyColBytes = await encodeBytes({ a: new Float64Array(0), b: [] }, { header: true });
+    expect(emptyColBytes.byteLength).toBe(0);
   });
 
   test("onProgress reports monotonic progress across inline, time-sliced, worker pool, columnar, and iterables", async () => {
@@ -1063,14 +1108,14 @@ describe("client encode() returning Promise<Blob>", () => {
       encodedBytes: number;
       ratio?: number;
     }> = [];
-    const smallBlob = await encode(smallRows, {
+    const smallOut = await encodeBytes(smallRows, {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: false,
       onProgress: (p) => smallEvents.push(p),
     });
     expect(smallEvents.length).toBe(1);
-    assertMonotonic(smallEvents, 120, smallBlob.size, true);
+    assertMonotonic(smallEvents, 120, smallOut.byteLength, true);
 
     // 2. Multi-chunk array (main thread time-sliced + worker pool)
     const bigRows = Array.from({ length: 5500 }, (_, i) => ({
@@ -1080,25 +1125,25 @@ describe("client encode() returning Promise<Blob>", () => {
     }));
 
     const mainEvents: typeof smallEvents = [];
-    const mainBlob = await encode(bigRows, {
+    const mainOut = await encodeBytes(bigRows, {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: false,
       onProgress: (p) => mainEvents.push(p),
     });
     expect(mainEvents.length).toBeGreaterThan(1);
-    assertMonotonic(mainEvents, 5500, mainBlob.size, true);
+    assertMonotonic(mainEvents, 5500, mainOut.byteLength, true);
 
     const workerEvents: typeof smallEvents = [];
-    const workerBlob = await encode(bigRows, {
+    const workerOut = await encodeBytes(bigRows, {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: true,
       workerUrl: WORKER_URL,
       onProgress: (p) => workerEvents.push(p),
     });
     expect(workerEvents.length).toBeGreaterThan(1);
-    assertMonotonic(workerEvents, 5500, workerBlob.size, true);
+    assertMonotonic(workerEvents, 5500, workerOut.byteLength, true);
 
     // 3. Columnar input (main thread + worker pool)
     const columnar = {
@@ -1108,23 +1153,23 @@ describe("client encode() returning Promise<Blob>", () => {
     };
 
     const colMainEvents: typeof smallEvents = [];
-    const colMainBlob = await encode(columnar, {
+    const colMainOut = await encodeBytes(columnar, {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: false,
       onProgress: (p) => colMainEvents.push(p),
     });
-    assertMonotonic(colMainEvents, 5500, colMainBlob.size, true);
+    assertMonotonic(colMainEvents, 5500, colMainOut.byteLength, true);
 
     const colWorkerEvents: typeof smallEvents = [];
-    const colWorkerBlob = await encode(columnar, {
+    const colWorkerOut = await encodeBytes(columnar, {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: true,
       workerUrl: WORKER_URL,
       onProgress: (p) => colWorkerEvents.push(p),
     });
-    assertMonotonic(colWorkerEvents, 5500, colWorkerBlob.size, true);
+    assertMonotonic(colWorkerEvents, 5500, colWorkerOut.byteLength, true);
 
     // 4. Sync Iterable & AsyncIterable (totalRows & ratio must be undefined)
     function* syncIter() {
@@ -1135,23 +1180,23 @@ describe("client encode() returning Promise<Blob>", () => {
     }
 
     const syncEvents: typeof smallEvents = [];
-    const syncBlob = await encode(syncIter(), {
+    const syncOut = await encodeBytes(syncIter(), {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: false,
       onProgress: (p) => syncEvents.push(p),
     });
-    assertMonotonic(syncEvents, 3200, syncBlob.size, false);
+    assertMonotonic(syncEvents, 3200, syncOut.byteLength, false);
 
     const asyncEvents: typeof smallEvents = [];
-    const asyncBlob = await encode(asyncIter(), {
+    const asyncOut = await encodeBytes(asyncIter(), {
       header: true,
-      lineDelimiter: "\n",
+      newline: "\n",
       worker: true,
       workerUrl: WORKER_URL,
       onProgress: (p) => asyncEvents.push(p),
     });
-    assertMonotonic(asyncEvents, 3200, asyncBlob.size, false);
+    assertMonotonic(asyncEvents, 3200, asyncOut.byteLength, false);
   });
 });
 
@@ -1192,14 +1237,13 @@ describe("client worker encode byte parity", () => {
     rows: readonly (readonly unknown[] | Record<string, unknown>)[],
     header: string[]
   ) {
-    const options = { header, cellDelimiter: ";", lineDelimiter: "\r\n" };
-    const blob = await encode(rows, { ...options, worker: true, workerUrl: WORKER_URL });
-    await expectBlobBytes(blob, CSV.encode(rows, options));
+    const options = { header, delimiter: ";", newline: "\r\n" };
+    const actual = await encodeBytes(rows, { ...options, worker: true, workerUrl: WORKER_URL });
+    expectBytesEqual(actual, CSV.stringify(rows, options));
   }
 
-  async function expectBlobBytes(blob: Blob, csv: string) {
+  function expectBytesEqual(actual: Uint8Array, csv: string) {
     const expected = new TextEncoder().encode(csv);
-    const actual = new Uint8Array(await blob.arrayBuffer());
     expect(actual.length).toBe(expected.length);
     expect(actual.findIndex((byte, index) => byte !== expected[index])).toBe(-1);
   }
@@ -1244,7 +1288,7 @@ describe("client worker encode byte parity", () => {
 
     for (const header of [["value", "callback"], ["value"]]) {
       await expect(
-        encode(rows, { header, worker: true, workerUrl: WORKER_URL })
+        encodeBytes(rows, { header, worker: true, workerUrl: WORKER_URL })
       ).rejects.toMatchObject({ name: "DataCloneError" });
     }
   });
@@ -1252,20 +1296,20 @@ describe("client worker encode byte parity", () => {
   test("keeps surrogate pairs intact across UTF-8 chunk boundaries", async () => {
     const rows = Array.from({ length: 4300 }, () => ["\udc00x\ud800"]);
     const columns = { text: rows.map(row => row[0]!) };
-    const options = { lineDelimiter: "\udc00\ud800", cast: ["primitive" as const] };
-    const expected = CSV.encode(rows, options);
+    const options = { header: false, newline: "\udc00\ud800", cast: ["primitive" as const] };
+    const expected = CSV.stringify(rows, options);
     for (const worker of [false, true]) {
       for (const input of [rows, columns, rows.values(), (async function* () { yield* rows; })()]) {
-        let bytes = 0;
-        const blob = await encode(input, {
+        let seenBytes = 0;
+        const actual = await encodeToBytes(input, {
           ...options, worker, workerUrl: WORKER_URL,
           onProgress(event) {
-            expect(event.encodedBytes).toBeGreaterThanOrEqual(bytes);
-            bytes = event.encodedBytes;
+            expect(event.encodedBytes).toBeGreaterThanOrEqual(seenBytes);
+            seenBytes = event.encodedBytes;
           },
         });
-        expect(bytes).toBe(blob.size);
-        await expectBlobBytes(blob, expected);
+        expect(seenBytes).toBe(actual.byteLength);
+        expectBytesEqual(actual, expected);
       }
     }
   });
@@ -1289,7 +1333,7 @@ describe("client worker encode byte parity", () => {
         closed();
       }
     }
-    await expect(encode(produce(), {
+    await expect(encodeBytes(produce(), {
       worker: true,
       workerUrl: WORKER_URL,
       onProgress() { throw error; },
@@ -1305,7 +1349,7 @@ describe("client worker encode byte parity", () => {
     const rows = Array.from({ length: 4300 }, (_, i) => ({ value: i }));
 
     await expect(
-      encode(rows, {
+      encodeBytes(rows, {
         worker: true,
         workerUrl: WORKER_URL,
         signal: controller.signal,
@@ -1328,7 +1372,7 @@ describe("client worker encode byte parity", () => {
       yield* rows.slice(2000);
     }
 
-    const blob = await encode(produce(), {
+    const actual = await encodeBytes(produce(), {
       header: true,
       worker: true,
       workerUrl: WORKER_URL,
@@ -1340,10 +1384,10 @@ describe("client worker encode byte parity", () => {
     });
 
     expect(completed).toEqual([2000, rows.length]);
-    await expectBlobBytes(blob, CSV.encode(rows, { header: true }));
+    expectBytesEqual(actual, CSV.stringify(rows, { header: true }));
   });
 
-  test("auto workers encode projected object cells with the same bytes as CSV.encode", async () => {
+  test("auto workers encode projected object cells with the same bytes as CSV.stringify", async () => {
     const url = new URL("../dist/client.mjs", import.meta.url);
     const client: typeof import("../src/client") = await import(url.href);
     const mixed = [NaN, -0, null, undefined, true, 7n, Symbol("cell"), { toString: () => 'a;"b' }];
@@ -1353,13 +1397,13 @@ describe("client worker encode byte parity", () => {
       ["__proto__"]: `row ${i}`,
       unused: () => i,
     }));
-    const options = { header: ['a"\n\u2028', "#40", "__proto__", "missing", "#40", "toString"], cellDelimiter: ";" };
-    const expected = CSV.encode(rows, options);
+    const options = { header: ['a"\n\u2028', "#40", "__proto__", "missing", "#40", "toString"], delimiter: ";" };
+    const expected = CSV.stringify(rows, options);
     try {
       for (const input of [rows, rows.values(), (async function* () { yield* rows; })()]) {
-        await expectBlobBytes(await client.encode(input, options), expected);
+        expectBytesEqual(await client.bytes(input, options), expected);
       }
-      await expect(client.encode(rows, { ...options, worker: true })).rejects.toMatchObject({ name: "DataCloneError" });
+      await expect(client.bytes(rows, { ...options, worker: true })).rejects.toMatchObject({ name: "DataCloneError" });
     } finally {
       client.terminateWorker();
     }
@@ -1373,8 +1417,8 @@ describe("client worker encode byte parity", () => {
     rows[4250] = [Symbol("extra"), "cells", { toString: () => "at" }, "end"];
     try {
       for (const header of [true, ["short"], []]) {
-        const options = { header, lineDelimiter: "\udc00\ud800" };
-        await expectBlobBytes(await client.encode(rows, options), CSV.encode(rows, options));
+        const options = { header, newline: "\udc00\ud800" };
+        expectBytesEqual(await client.bytes(rows, options), CSV.stringify(rows, options));
       }
     } finally {
       client.terminateWorker();
@@ -1401,7 +1445,7 @@ describe("client worker encode byte parity", () => {
     });
     try {
       for (const count of [20, 4300]) {
-        await expectBlobBytes(await client.encode(makeRows(count), options), CSV.encode(makeRows(count), options));
+        expectBytesEqual(await client.bytes(makeRows(count), options), CSV.stringify(makeRows(count), options));
       }
     } finally {
       client.terminateWorker();
@@ -1430,15 +1474,188 @@ describe("client worker encode byte parity", () => {
       tail: [...Array<unknown>(rowCount - 1), "last"],
       numbers,
     };
-    const options = { header: Object.keys(columns).reverse(), lineDelimiter: "\r\n" };
-    const expected = CSV.encode(columns, options);
+    const options = { header: Object.keys(columns).reverse(), newline: "\r\n" };
+    const expected = CSV.stringify(columns, options);
 
     try {
-      const blob = await client.encode(columns, { ...options, worker: true });
-      await expectBlobBytes(blob, expected);
+      const actual = await client.bytes(columns, { ...options, worker: true });
+      expectBytesEqual(actual, expected);
       expect(numbers.byteLength).toBe(rowCount * Float64Array.BYTES_PER_ELEMENT);
       expect(backing.byteLength).toBe(before.byteLength);
       expect(backing.findIndex((value, i) => value !== before[i])).toBe(-1);
+    } finally {
+      client.terminateWorker();
+    }
+  });
+});
+
+describe("bundled worker fast-path parity regressions", () => {
+  test("inline ASCII/UTF-8/BOM and >=256KB quoted peelInlineHeader match CSV.parse", async () => {
+    const smallUTF8 = new Blob(["a,b\n1,café\n2,🚀\n"], { type: "text/csv" });
+    const smallBOM = new Blob([new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from("a,b\n1,hi\n")])]);
+    const smallBadUTF8 = new Blob([new Uint8Array([...Buffer.from("a,b\n1,"), 0xff, 0x0a])]);
+    for (const [blob, opts] of [
+      [smallUTF8, { header: true, worker: false }] as const,
+      [smallBOM, { header: true, worker: false }] as const,
+      [smallBadUTF8, { header: true, worker: false }] as const,
+    ]) {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      expect(await parse(blob, opts)).toEqual(CSV.parse(bytes, opts));
+    }
+
+    const row = `"1001","quoted ""text""","TRUE","3.1415926535897932","ok"\r\n`;
+    const quotedMedium = '"id","note","flag","pi","status"\r\n' + row.repeat(6000);
+    const mediumBlob = new Blob([quotedMedium], { type: "text/csv" });
+    expect(mediumBlob.size).toBeGreaterThanOrEqual(256 * 1024);
+    expect(mediumBlob.size).toBeLessThan(3 * 1024 * 1024);
+    for (const cast of [true, false]) {
+      expect(await parse(mediumBlob, { header: true, cast, worker: false })).toEqual(
+        CSV.parse(quotedMedium, { header: true, cast })
+      );
+    }
+  });
+
+  test("bundled SpanBatch streaming preserves nums, booleans, UTF-8, long cells, __proto__, and earlyLaunch fallbacks", async () => {
+    const url = new URL("../dist/client.mjs", import.meta.url);
+    const client: typeof import("../src/client") = await import(url.href);
+    const hdr = "id,flag,float17,city,__proto__,note";
+    const lines: string[] = [hdr];
+    for (let i = 0; i < 60_000; i++) {
+      const flag = i % 2 === 0 ? "true" : "false";
+      const f17 = i % 3 === 0 ? "38.7040221234567891" : "-74.9336899876543219";
+      const city = i % 10 === 0 ? '"São ""Paulo"""' : "Austin";
+      const note = i === 35_000 ? "z".repeat(16_500) : `note-${i}`;
+      lines.push(`${i},${flag},${f17},${city},safe,${note}`);
+    }
+    const csvText = lines.join("\n") + "\n";
+    const blob = new Blob([csvText], { type: "text/csv" });
+    expect(blob.size).toBeGreaterThanOrEqual(3 * 1024 * 1024);
+    const expected = CSV.parse(csvText, { header: true, cast: true });
+
+    try {
+      // earlyLaunch (explicit delimiter) callback
+      const cbRows: unknown[] = [];
+      await client.stream.parse(blob, { header: true, cast: true, delimiter: "," }, (r) => cbRows.push(r));
+      expect(cbRows).toEqual(expected);
+
+      // preload (autodetect delimiter) async iterator
+      const iterRows: unknown[] = [];
+      for await (const r of client.stream.parse(blob, { header: true, cast: true })) iterRows.push(r);
+      expect(iterRows).toEqual(expected);
+
+      // Explicit \r newline skips earlyLaunch cleanly and matches CSV.parse
+      const crText = "a,b\r" + "1,x\r".repeat(800_000);
+      const crBlob = new Blob([crText], { type: "text/csv" });
+      expect(crBlob.size).toBeGreaterThanOrEqual(3 * 1024 * 1024);
+      const crRows: unknown[] = [];
+      await client.stream.parse(crBlob, { header: true, delimiter: ",", newline: "\r" }, (r) => crRows.push(r));
+      expect(crRows).toEqual(CSV.parse(crText, { header: true, newline: "\r" }));
+
+      // Ragged row right after 512KB triggers slice width-mismatch fallback (headOffset)
+      const headChunk = "1,2,3\n".repeat(Math.ceil((512 * 1024) / 6));
+      const tailChunk = "4,5,6\n".repeat(Math.ceil((2.7 * 1024 * 1024) / 6));
+      const raggedText = `a,b,c\n${headChunk}9,8\n${tailChunk}`;
+      const raggedBlob = new Blob([raggedText], { type: "text/csv" });
+      expect(raggedBlob.size).toBeGreaterThanOrEqual(3 * 1024 * 1024);
+      const raggedOut: unknown[] = [];
+      await client.stream.parse(raggedBlob, { header: true, delimiter: "," }, (r) => raggedOut.push(r));
+      expect(raggedOut).toEqual(CSV.parse(raggedText, { header: true }));
+
+      // Abort mid-stream cancels active earlyLaunch workers cleanly
+      const controller = new AbortController();
+      await expect(
+        client.stream.parse(blob, { header: true, delimiter: ",", signal: controller.signal }, (_r, idx) => {
+          if (idx === 10) controller.abort(new Error("stop early"));
+        })
+      ).rejects.toThrow("stop early");
+    } finally {
+      client.terminateWorker();
+    }
+  });
+
+  test("bundled encode configId cache handles late non-numeric demotion and sequential option switches", async () => {
+    const url = new URL("../dist/client.mjs", import.meta.url);
+    const client: typeof import("../src/client") = await import(url.href);
+    const rows = Array.from({ length: 7500 }, (_, i) => ({
+      id: i,
+      // Passes all 9 initial descriptor probes (0..3, 17, 200, 0.25N, 0.5N, 0.75N, N-1), demotes mid-stream at 4100
+      elev: i === 4100 ? "N/A" : i * 2,
+      label: `item-${i}`,
+    }));
+
+    try {
+      const opts1 = { header: true, delimiter: ",", newline: "\n" };
+      expect(await client.bytes(rows, opts1)).toEqual(
+        new TextEncoder().encode(CSV.stringify(rows, opts1))
+      );
+
+      // Reuse warm worker pool immediately with different delimiters and explicit headers (must not read stale configId)
+      const opts2 = { header: ["label", "elev", "id"], delimiter: "\t", newline: "\r\n" };
+      expect(await client.bytes(rows, opts2)).toEqual(
+        new TextEncoder().encode(CSV.stringify(rows, opts2))
+      );
+    } finally {
+      client.terminateWorker();
+    }
+  });
+
+  test("inline >=1.5MB splitting and heterogeneous SpanBatch UTF-8/mask transitions preserve parity", async () => {
+    const url = new URL("../dist/client.mjs", import.meta.url);
+    const client: typeof import("../src/client") = await import(url.href);
+
+    // 1. >=1.5MB quoted + multiline quoted field crossing midpoint cut (tests fallback + clean split)
+    const rowNormal = '1,"alpha","beta",3.5\n';
+    const bigLines = ['id,a,b,val\n'];
+    const rowCount = Math.ceil((1.65 * 1024 * 1024) / rowNormal.length);
+    for (let i = 0; i < rowCount; i++) {
+      bigLines.push(i === Math.floor(rowCount * 0.25) ? `2,"line1\nline2","tail",4.25\n` : rowNormal);
+    }
+    const bigBytes = new TextEncoder().encode(bigLines.join(""));
+    const bigBlob = new Blob([bigBytes], { type: "text/csv" });
+    expect(bigBlob.size).toBeGreaterThanOrEqual(1.5 * 1024 * 1024);
+    expect(bigBlob.size).toBeLessThan(3 * 1024 * 1024);
+    expect(await parse(bigBlob, { header: true, cast: true, worker: false })).toEqual(
+      CSV.parse(bigBytes, { header: true, cast: true })
+    );
+    expect(await parse(bigBlob, { header: false, cast: false, worker: false })).toEqual(
+      CSV.parse(bigBytes, { header: false, cast: false })
+    );
+
+    // Also test clean CRLF inline splitting with explicit newline
+    const crlfRows = '1,"alpha",3.5\r\n'.repeat(Math.ceil((1.65 * 1024 * 1024) / 16));
+    const crlfBlob = new Blob([crlfRows], { type: "text/csv" });
+    expect(await parse(crlfBlob, { header: false, cast: true, newline: "\r\n", worker: false })).toEqual(
+      CSV.parse(crlfRows, { header: false, cast: true, newline: "\r\n" })
+    );
+
+    // 2. Heterogeneous >=3MB SpanBatch: early plain ASCII chunk -> mid chunk with nums/bools/2-4byte UTF-8 + bad bytes -> late ASCII chunk
+    const chunks: Uint8Array[] = [new TextEncoder().encode("id,flag,label,note\n")];
+    const plainRow = new TextEncoder().encode("plain,text,austin,ok\n");
+    for (let i = 0; i < 45_000; i++) chunks.push(plainRow); // fills slice 0 & first 256KB chunk with zero masks
+    const mixedLeft = new TextEncoder().encode('42,true,"Orăștie 日本 🚀","ok""q"\n43,false,');
+    const mixedBad = new Uint8Array([0xff, 0xc0, 0xaf, 0xed, 0xa0, 0x80]); // invalid, overlong, UTF-16 surrogate
+    const mixedRight = new TextEncoder().encode(",done\n");
+    for (let i = 0; i < 15_000; i++) chunks.push(mixedLeft, mixedBad, mixedRight);
+    for (let i = 0; i < 65_000; i++) chunks.push(plainRow);
+    const totalLen = chunks.reduce((s, c) => s + c.length, 0);
+    const merged = new Uint8Array(totalLen);
+    let pos = 0;
+    for (const c of chunks) {
+      merged.set(c, pos);
+      pos += c.length;
+    }
+    expect(merged.byteLength).toBeGreaterThanOrEqual(3 * 1024 * 1024);
+    const expectedStream = CSV.parse(merged, { header: true, cast: true });
+    try {
+      const gotCb: unknown[] = [];
+      await client.stream.parse(new Blob([merged]), { header: true, cast: true, delimiter: "," }, r => gotCb.push(r));
+      expect(gotCb).toEqual(expectedStream);
+
+      const gotIter: unknown[] = [];
+      for await (const r of client.stream.parse(new Blob([merged]), { header: true, cast: true, delimiter: "," })) {
+        gotIter.push(r);
+      }
+      expect(gotIter).toEqual(expectedStream);
     } finally {
       client.terminateWorker();
     }

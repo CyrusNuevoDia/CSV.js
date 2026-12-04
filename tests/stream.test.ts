@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import CSV, { stream } from "../src/index";
+import * as CSV from "../src/index";
+import { stream } from "../src/index";
 
 const spectrumDir = path.join(import.meta.dir, "fixtures", "spectrum");
 const distDir = path.resolve(import.meta.dir, "..", "dist");
@@ -85,23 +86,23 @@ describe("CSV.stream sync and async compliance", () => {
 
     test(`spectrum ${name} matches across sync and async streams at tiny chunk sizes`, async () => {
       // Direct single string & single Uint8Array sync iterators
-      expect([...CSV.stream(csvText, { header: true, cast: false })]).toEqual(expected);
-      expect([...stream(csvBytes, { header: true, cast: false })]).toEqual(expected);
+      expect([...CSV.stream.parse(csvText, { header: true, cast: false })]).toEqual(expected);
+      expect([...stream.parse(csvBytes, { header: true, cast: false })]).toEqual(expected);
 
       for (const size of [1, 3, 7, 17, 64]) {
-        const syncStrOut = [...CSV.stream(chunkStringSync(csvText, size), { header: true, cast: false })];
+        const syncStrOut = [...CSV.stream.parse(chunkStringSync(csvText, size), { header: true, cast: false })];
         expect(syncStrOut).toEqual(expected);
 
-        const syncByteOut = [...stream(chunkBytesSync(csvBytes, size), { header: true, cast: false })];
+        const syncByteOut = [...stream.parse(chunkBytesSync(csvBytes, size), { header: true, cast: false })];
         expect(syncByteOut).toEqual(expected);
 
         const asyncStrOut = await collectAsync(
-          CSV.stream(chunkStringAsync(csvText, size), { header: true, cast: false })
+          CSV.stream.parse(chunkStringAsync(csvText, size), { header: true, cast: false })
         );
         expect(asyncStrOut).toEqual(expected);
 
         const asyncByteOut = await collectAsync(
-          stream(chunkBytesAsync(csvBytes, size), { header: true, cast: false })
+          stream.parse(chunkBytesAsync(csvBytes, size), { header: true, cast: false })
         );
         expect(asyncByteOut).toEqual(expected);
       }
@@ -111,7 +112,7 @@ describe("CSV.stream sync and async compliance", () => {
         rsChunks.push(csvBytes.subarray(i, i + 5));
       }
       const rsOut = await collectAsync(
-        CSV.stream(toReadableStream(rsChunks), { header: true, cast: false })
+        CSV.stream.parse(toReadableStream(rsChunks), { header: true, cast: false })
       );
       expect(rsOut).toEqual(expected);
     });
@@ -128,10 +129,10 @@ describe("CSV.stream sync and async compliance", () => {
       yield "9,10\n";
     }
     const firstSync: unknown[] = [];
-    for (const row of CSV.stream(syncSource(), {
+    for (const row of CSV.stream.parse(syncSource(), {
       header: true,
-      cellDelimiter: ",",
-      lineDelimiter: "\n",
+      delimiter: ",",
+      newline: "\n",
     })) {
       firstSync.push(row);
       if (firstSync.length === 1) break;
@@ -150,7 +151,7 @@ describe("CSV.stream sync and async compliance", () => {
       yield "5,6\n";
     }
     const firstAuto: unknown[] = [];
-    for (const row of CSV.stream(autoSource(), { header: true })) {
+    for (const row of CSV.stream.parse(autoSource(), { header: true })) {
       firstAuto.push(row);
       if (firstAuto.length === 1) break;
     }
@@ -169,7 +170,7 @@ describe("CSV.stream sync and async compliance", () => {
       },
     });
     const firstAsync: unknown[] = [];
-    for await (const row of CSV.stream(rs, { header: true })) {
+    for await (const row of CSV.stream.parse(rs, { header: true })) {
       firstAsync.push(row);
       if (firstAsync.length === 1) break;
     }
@@ -240,8 +241,8 @@ describe("CSV.stream sync and async compliance", () => {
       const csvText = lines.join(nl) + (rand() < 0.5 ? nl : "");
       const csvBytes = enc.encode(csvText);
       const opts = {
-        cellDelimiter: delim,
-        lineDelimiter: nl,
+        delimiter: delim,
+        newline: nl,
         header: useHeader,
         cast,
       };
@@ -257,12 +258,12 @@ describe("CSV.stream sync and async compliance", () => {
           p += step;
         }
       }
-      expect([...CSV.stream(randSyncStrChunks(), opts)]).toEqual(expected);
+      expect([...CSV.stream.parse(randSyncStrChunks(), opts)]).toEqual(expected);
 
       // Sync callback returns undefined synchronously (not a Promise)
       const syncCbRows: unknown[] = [];
       const syncCbIndices: number[] = [];
-      const syncRet = CSV.stream(randSyncStrChunks(), opts, (row, idx) => {
+      const syncRet = CSV.stream.parse(randSyncStrChunks(), opts, (row, idx) => {
         syncCbRows.push(row);
         syncCbIndices.push(idx);
       });
@@ -278,11 +279,11 @@ describe("CSV.stream sync and async compliance", () => {
           p += step;
         }
       }
-      expect(await collectAsync(CSV.stream(randByteChunks(), opts))).toEqual(expected);
+      expect(await collectAsync(CSV.stream.parse(randByteChunks(), opts))).toEqual(expected);
 
       const asyncCbRows: unknown[] = [];
       const asyncCbIndices: number[] = [];
-      const asyncRet = await CSV.stream(randByteChunks(), opts, (row, idx) => {
+      const asyncRet = await CSV.stream.parse(randByteChunks(), opts, (row, idx) => {
         asyncCbRows.push(row);
         asyncCbIndices.push(idx);
       });
@@ -308,15 +309,15 @@ describe("CSV.stream sync and async compliance", () => {
     const expectedCast = CSV.parse(bigText, { header: true, cast: true });
     const expectedRaw = CSV.parse(bigText, { header: true, cast: false });
 
-    expect([...CSV.stream(chunkStringSync(bigText, 11177), { header: true, cast: true })]).toEqual(
+    expect([...CSV.stream.parse(chunkStringSync(bigText, 11177), { header: true, cast: true })]).toEqual(
       expectedCast
     );
-    expect([...CSV.stream(chunkBytesSync(bigBytes, 11177), { header: true, cast: true })]).toEqual(
+    expect([...CSV.stream.parse(chunkBytesSync(bigBytes, 11177), { header: true, cast: true })]).toEqual(
       expectedCast
     );
 
     const wasmRows: unknown[] = [];
-    await CSV.stream(chunkBytesAsync(bigBytes, 13001), { header: true, cast: false }, (row) => {
+    await CSV.stream.parse(chunkBytesAsync(bigBytes, 13001), { header: true, cast: false }, (row) => {
       wasmRows.push(row);
     });
     expect(wasmRows).toEqual(expectedRaw);
@@ -331,48 +332,48 @@ describe("CSV.stream sync and async compliance", () => {
       bomPayload.subarray(0, 3),
       bomPayload.subarray(3),
     ]);
-    expect(await collectAsync(CSV.stream(splitBomStream, { header: true }))).toEqual([
+    expect(await collectAsync(CSV.stream.parse(splitBomStream, { header: true }))).toEqual([
       { a: 1, b: 2 },
     ]);
 
-    expect([...CSV.stream(["\uFEFF", "a,b\n", "1,2"], { header: true })]).toEqual([
+    expect([...CSV.stream.parse(["\uFEFF", "a,b\n", "1,2"], { header: true })]).toEqual([
       { a: 1, b: 2 },
     ]);
 
     const emojiText = "k,v\r\nhello,\"🚀\r\nworld\"\r\nfoo,\"a\"\"b\"\"c\"\r\n";
     const emojiBytes = enc.encode(emojiText);
     const emojiExpected = CSV.parse(emojiText, { header: true });
-    expect([...CSV.stream(chunkBytesSync(emojiBytes, 1), { header: true })]).toEqual(
+    expect([...CSV.stream.parse(chunkBytesSync(emojiBytes, 1), { header: true })]).toEqual(
       emojiExpected
     );
-    expect([...CSV.stream(chunkStringSync(emojiText, 1), { header: true })]).toEqual(
+    expect([...CSV.stream.parse(chunkStringSync(emojiText, 1), { header: true })]).toEqual(
       emojiExpected
     );
 
-    expect([...CSV.stream([] as string[])]).toEqual([]);
-    expect([...CSV.stream(["", "   ", "\n  "])]).toEqual([]);
+    expect([...CSV.stream.parse([] as string[])]).toEqual([]);
+    expect([...CSV.stream.parse(["", "   ", "\n  "])]).toEqual([]);
     expect(
       await collectAsync(
-        CSV.stream(
+        CSV.stream.parse(
           toReadableStream([new Uint8Array([0xef, 0xbb]), new Uint8Array([0xbf, 32])])
         )
       )
     ).toEqual([]);
 
     const leadWs = "   \na,b\n1,2\n   ";
-    expect([...CSV.stream(chunkStringSync(leadWs, 2), { header: false })]).toEqual(
+    expect([...CSV.stream.parse(chunkStringSync(leadWs, 2), { header: false })]).toEqual(
       CSV.parse(leadWs, { header: false })
     );
-    expect([...CSV.stream(chunkBytesSync(enc.encode(leadWs), 2), { header: false })]).toEqual(
+    expect([...CSV.stream.parse(chunkBytesSync(enc.encode(leadWs), 2), { header: false })]).toEqual(
       CSV.parse(leadWs, { header: false })
     );
 
     const malformed = 'a"b,c\n"unclosed,"still';
     expect([
-      ...CSV.stream(chunkStringSync(malformed, 2), { header: false, cast: false }),
+      ...CSV.stream.parse(chunkStringSync(malformed, 2), { header: false, cast: false }),
     ]).toEqual(CSV.parse(malformed, { header: false, cast: false }));
     expect([
-      ...CSV.stream(chunkBytesSync(enc.encode(malformed), 2), {
+      ...CSV.stream.parse(chunkBytesSync(enc.encode(malformed), 2), {
         header: false,
         cast: false,
       }),
@@ -380,20 +381,20 @@ describe("CSV.stream sync and async compliance", () => {
 
     const customDelim = "x::y;;10::true;;20::false";
     const customOpts = {
-      cellDelimiter: "::",
-      lineDelimiter: ";;",
+      delimiter: "::",
+      newline: ";;",
       header: true,
       cast: [(v: string) => `#${v}`, "Boolean"] as const,
     };
-    expect([...CSV.stream(chunkStringSync(customDelim, 3), customOpts)]).toEqual(
+    expect([...CSV.stream.parse(chunkStringSync(customDelim, 3), customOpts)]).toEqual(
       CSV.parse(customDelim, customOpts)
     );
-    expect([...CSV.stream(chunkBytesSync(enc.encode(customDelim), 3), customOpts)]).toEqual(
+    expect([...CSV.stream.parse(chunkBytesSync(enc.encode(customDelim), 3), customOpts)]).toEqual(
       CSV.parse(customDelim, customOpts)
     );
 
     const autoTsv = "col1\tcol2\n1\talpha\n2\tbeta\n";
-    expect([...CSV.stream(chunkBytesSync(enc.encode(autoTsv), 4), { header: true })]).toEqual(
+    expect([...CSV.stream.parse(chunkBytesSync(enc.encode(autoTsv), 4), { header: true })]).toEqual(
       CSV.parse(autoTsv, { header: true })
     );
   });
@@ -405,10 +406,10 @@ describe("CSV.stream sync and async compliance", () => {
       return value;
     }];
     for (const chunk of ["ok\nbad\n", enc.encode("ok\nbad\n")]) {
-      const options = { cast, lineDelimiter: "\n", cellDelimiter: "," };
-      expect([...CSV.stream([chunk], { ...options, limit: 1 })]).toEqual([["ok"]]);
-      expect(() => [...CSV.stream([chunk], { ...options, limit: 2 })]).toThrow(invalid);
-      expect(() => CSV.stream([chunk], { ...options, limit: 1 }, () => {
+      const options = { header: false, cast, newline: "\n", delimiter: "," };
+      expect([...CSV.stream.parse([chunk], { ...options, limit: 1 })]).toEqual([["ok"]]);
+      expect(() => [...CSV.stream.parse([chunk], { ...options, limit: 2 })]).toThrow(invalid);
+      expect(() => CSV.stream.parse([chunk], { ...options, limit: 1 }, () => {
         throw invalid;
       })).toThrow(invalid);
     }
@@ -424,8 +425,9 @@ describe("CSV.stream sync and async compliance", () => {
         closed++;
       }
     }
-    const rows = CSV.stream(source(), {
-      lineDelimiter: "\n", cellDelimiter: ",",
+    const rows = CSV.stream.parse(source(), {
+      header: false,
+      newline: "\n", delimiter: ",",
       cast: [(value: string) => {
         if (value === "bad") throw new Error("parsed past buffered rows");
         return value;
@@ -439,8 +441,8 @@ describe("CSV.stream sync and async compliance", () => {
   });
 
   test("async iteration awaits thenable rows already buffered from the same chunk", async () => {
-    const rows = CSV.stream(chunkStringAsync("then\na\nb\nc\n", 64), {
-      header: true, cellDelimiter: ",", lineDelimiter: "\n",
+    const rows = CSV.stream.parse(chunkStringAsync("then\na\nb\nc\n", 64), {
+      header: true, delimiter: ",", newline: "\n",
       cast: [(value: string) => (resolve: (s: string) => void, reject: (e: Error) => void) => {
         if (value === "c") reject(new Error("rejected row"));
         else resolve(value);
@@ -463,9 +465,9 @@ describe("CSV.stream sync and async compliance", () => {
         yield buffer.subarray(0, chunk.length);
       }
     }
-    const options = { cellDelimiter: ",", lineDelimiter: "\r\n", cast: false };
+    const options = { header: false, delimiter: ",", newline: "\r\n", cast: false };
     for (const source of [reusedBuffers(), chunkStringSync(text, 2039)]) {
-      expect([...CSV.stream(source, options)]).toEqual([["1", note], ["2", "done"]]);
+      expect([...CSV.stream.parse(source, options)]).toEqual([["1", note], ["2", "done"]]);
     }
   });
 
@@ -473,8 +475,8 @@ describe("CSV.stream sync and async compliance", () => {
     const prefix = '1,true,"x,y"\n'.repeat(1100);
     const text = prefix + 'false,2\n"3",text,42,extra\n0,"false",end';
     for (const cast of [false, true]) {
-      const rows = [...CSV.stream(chunkBytesSync(enc.encode(text), 4093), {
-        cast, lineDelimiter: "\n", cellDelimiter: ",",
+      const rows = [...CSV.stream.parse(chunkBytesSync(enc.encode(text), 4093), {
+        header: false, cast, newline: "\n", delimiter: ",",
       })];
       expect(rows.length).toBe(1103);
       expect(rows[0]).not.toBe(rows[1]);
@@ -504,26 +506,26 @@ describe("CSV.stream sync and async compliance", () => {
         },
       };
     }
-    const options = { lineDelimiter: "\n", cellDelimiter: "," };
-    expect([...CSV.stream(source(), options)]).toEqual([[1], [2]]);
+    const options = { header: false, newline: "\n", delimiter: "," };
+    expect([...CSV.stream.parse(source(), options)]).toEqual([[1], [2]]);
     const sync = source();
     const rows: unknown[] = [];
-    await CSV.stream({ [Symbol.asyncIterator]: () => ({
+    await CSV.stream.parse({ [Symbol.asyncIterator]: () => ({
       next: async () => sync.next(),
     }) }, options, row => rows.push(row));
     expect(rows).toEqual([[1], [2]]);
   });
 
   test("bulk byte skip preserves quoted lines, split CRLF, and an outer callback's tape", () => {
-    const options = { lineDelimiter: "\r\n", cellDelimiter: ",", cast: false };
+    const options = { header: false, newline: "\r\n", delimiter: ",", cast: false };
     const row = '"discard\r\nthis",x\r\n';
     const prefix = row.repeat(900);
     const bytes = enc.encode(prefix + "keep,1\r\nkeep,2");
     const source = [bytes.subarray(0, prefix.length - 1), bytes.subarray(prefix.length - 1)];
-    expect([...CSV.stream(source, { ...options, skip: 900 })]).toEqual([["keep", "1"], ["keep", "2"]]);
+    expect([...CSV.stream.parse(source, { ...options, skip: 900 })]).toEqual([["keep", "1"], ["keep", "2"]]);
     const outer = "left,right\r\n".repeat(1024);
     const rows: unknown[] = [];
-    CSV.stream([enc.encode(outer)], options, (record, index) => {
+    CSV.stream.parse([enc.encode(outer)], options, (record, index) => {
       if (index === 20) {
         expect(CSV.parse(bytes, { ...options, skip: 1000 })).toEqual([]);
         expect(CSV.parse(bytes, { ...options, limit: 2 })).toEqual([
@@ -547,21 +549,94 @@ describe("CSV.stream sync and async compliance", () => {
       [text.slice(0, 2), text.slice(2)],
       [bytes.subarray(0, 1), bytes.subarray(1)],
     ]) {
-      expect([...CSV.stream(chunks, options)]).toEqual(values);
+      expect([...CSV.stream.parse(chunks, options)]).toEqual(values);
       const rows: unknown[] = [];
-      CSV.stream(chunks, options, (row, index) => { rows[index] = row; });
+      CSV.stream.parse(chunks, options, (row, index) => { rows[index] = row; });
       expect(rows).toEqual(values);
     }
   });
 
-  test("built ESM and CJS bundles expose CSV.stream and stream", async () => {
+  test("built ESM and CJS bundles expose stream.parse, stream.stringify, and stream.bytes", async () => {
     const esm = await import(path.join(distDir, "index.mjs"));
-    expect(typeof esm.stream).toBe("function");
-    expect(typeof esm.default.stream).toBe("function");
+    expect(typeof esm.stream.parse).toBe("function");
+    expect(typeof esm.stream.stringify).toBe("function");
+    expect(typeof esm.stream.bytes).toBe("function");
 
     const cjsPath = path.join(distDir, "index.cjs");
     delete require.cache[cjsPath];
     const cjs = require(cjsPath);
-    expect(typeof cjs.stream).toBe("function");
+    expect(typeof cjs.stream.parse).toBe("function");
+    expect(typeof cjs.stream.stringify).toBe("function");
+    expect(typeof cjs.stream.bytes).toBe("function");
+  });
+
+  test("callback block LF-snap boundaries (~32.6KB) preserve quoted commas, CRLF, long rows, and multiline records", () => {
+    const header = "idx,name,city,note";
+    const rows = Array.from({ length: 2400 }, (_, i) => {
+      const name = i % 11 === 0 ? '"Last, First"' : `User_${i}`;
+      const note =
+        i % 350 === 0
+          ? `"${"long_".repeat(140)}"` // >512B single cell crosses block boundary without LF within 512B
+          : i % 251 === 0
+            ? '"line1\r\nline2"'
+            : `item_${i}_${"x".repeat(i % 19)}`;
+      return `${i},${name},"Austin, TX",${note}`;
+    });
+    const text = [header, ...rows].join("\r\n") + "\r\n";
+    expect(text.length).toBeGreaterThan(100_000);
+    const bytes = enc.encode(text);
+
+    for (const cast of [false, true]) {
+      const opts = { header: true, cast, delimiter: ",", newline: "\r\n" } as const;
+      const expected = CSV.parse(text, opts);
+      const directRows: unknown[] = [];
+      CSV.stream.parse(bytes, opts, (row, idx) => {
+        directRows[idx] = row;
+      });
+      expect(directRows).toEqual(expected);
+
+      const streamedRows: unknown[] = [];
+      CSV.stream.parse([bytes], opts, (row, idx) => {
+        streamedRows[idx] = row;
+      });
+      expect(streamedRows).toEqual(expected);
+    }
+  });
+
+  test("stream.stringify and stream.bytes match stringify and bytes across arrays, objects, columnar, and iterables", async () => {
+    const objRows = Array.from({ length: 4500 }, (_, i) => ({
+      id: i,
+      label: i % 5 === 0 ? `say "hi", ${i}` : `item-${i}`,
+      ok: i % 2 === 0,
+    }));
+    const expectedStr = CSV.stringify(objRows, { newline: "\n" });
+    const expectedBytes = CSV.bytes(objRows, { newline: "\n" });
+
+    expect([...CSV.stream.stringify(objRows, { newline: "\n" })].join("")).toBe(expectedStr);
+    expect(Buffer.concat([...CSV.stream.bytes(objRows, { newline: "\n" })])).toEqual(
+      Buffer.from(expectedBytes)
+    );
+
+    function* syncGen() {
+      yield* objRows;
+    }
+    async function* asyncGen() {
+      yield* objRows;
+    }
+
+    expect([...CSV.stream.stringify(syncGen(), { newline: "\n" })].join("")).toBe(expectedStr);
+    expect(
+      (await collectAsync(CSV.stream.stringify(asyncGen(), { newline: "\n" }))).join("")
+    ).toBe(expectedStr);
+    expect(
+      Buffer.concat(await collectAsync(CSV.stream.bytes(asyncGen(), { newline: "\n" })))
+    ).toEqual(Buffer.from(expectedBytes));
+
+    const columnar = {
+      id: Float64Array.from({ length: 4500 }, (_, i) => i),
+      label: objRows.map((r) => r.label),
+      ok: objRows.map((r) => r.ok),
+    };
+    expect([...CSV.stream.stringify(columnar, { newline: "\n" })].join("")).toBe(expectedStr);
   });
 });

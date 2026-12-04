@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import CSV from "../src/index";
+import * as CSV from "../src/index";
 
 const enc = new TextEncoder();
 
@@ -30,14 +30,14 @@ describe("red-team RFC 4180, adversarial, security, and SIMD boundary tests", ()
   });
 
   test("single-cell, single-column, header-only, and blank lines", () => {
-    expect(parseBoth("hello")).toEqual({ str: [["hello"]], bytes: [["hello"]] });
-    expect(parseBoth("42")).toEqual({ str: [[42]], bytes: [[42]] });
-    expect(parseBoth("a\nb\nc", { cast: false })).toEqual({
+    expect(parseBoth("hello", { header: false })).toEqual({ str: [["hello"]], bytes: [["hello"]] });
+    expect(parseBoth("42", { header: false })).toEqual({ str: [[42]], bytes: [[42]] });
+    expect(parseBoth("a\nb\nc", { header: false, cast: false })).toEqual({
       str: [["a"], ["b"], ["c"]],
       bytes: [["a"], ["b"], ["c"]],
     });
     expect(parseBoth("a,b,c\n", { header: true })).toEqual({ str: [], bytes: [] });
-    expect(parseBoth("a,b\r\n\r\n1,2\r\n\r\n3,4\r\n")).toEqual({
+    expect(parseBoth("a,b\r\n\r\n1,2\r\n\r\n3,4\r\n", { header: false })).toEqual({
       str: [
         ["a", "b"],
         [1, 2],
@@ -50,7 +50,7 @@ describe("red-team RFC 4180, adversarial, security, and SIMD boundary tests", ()
       ],
     });
     // Empty multi-cell row (,,) must be preserved
-    expect(parseBoth("a,b,c\n,,\n1,2,3", { cast: false })).toEqual({
+    expect(parseBoth("a,b,c\n,,\n1,2,3", { header: false, cast: false })).toEqual({
       str: [
         ["a", "b", "c"],
         ["", "", ""],
@@ -76,11 +76,11 @@ describe("red-team RFC 4180, adversarial, security, and SIMD boundary tests", ()
   });
 
   test("quote torture: consecutive quotes, embedded delimiters/newlines, multiline headers", () => {
-    expect(parseBoth('"", """", """"""', { cast: false })).toEqual({
+    expect(parseBoth('"", """", """"""', { header: false, cast: false })).toEqual({
       str: [["", ' """"', ' """"""']],
       bytes: [["", ' """"', ' """"""']],
     });
-    expect(parseBoth('"","""",""""""""', { cast: false })).toEqual({
+    expect(parseBoth('"","""",""""""""', { header: false, cast: false })).toEqual({
       str: [["", '"', '"""']],
       bytes: [["", '"', '"""']],
     });
@@ -94,7 +94,7 @@ describe("red-team RFC 4180, adversarial, security, and SIMD boundary tests", ()
 
   test("malformed quotes: unclosed EOF quote, stray mid-field quote, trailing chars after close", () => {
     // Unclosed quote at EOF
-    expect(parseBoth('a,b\n1,"unclosed field', { cast: false })).toEqual({
+    expect(parseBoth('a,b\n1,"unclosed field', { header: false, cast: false })).toEqual({
       str: [
         ["a", "b"],
         ["1", "unclosed field"],
@@ -106,7 +106,7 @@ describe("red-team RFC 4180, adversarial, security, and SIMD boundary tests", ()
     });
 
     // Stray mid-field quote in unquoted cell
-    expect(parseBoth('foo"bar,baz\n1,2', { cast: false })).toEqual({
+    expect(parseBoth('foo"bar,baz\n1,2', { header: false, cast: false })).toEqual({
       str: [
         ['foo"bar', "baz"],
         ["1", "2"],
@@ -118,7 +118,7 @@ describe("red-team RFC 4180, adversarial, security, and SIMD boundary tests", ()
     });
 
     // Trailing chars after closing quote before delimiter/newline
-    expect(parseBoth('"foo"bar,baz\n"x"y\n1,2', { cast: false })).toEqual({
+    expect(parseBoth('"foo"bar,baz\n"x"y\n1,2', { header: false, cast: false })).toEqual({
       str: [
         ["foobar", "baz"],
         ["xy"],
@@ -278,7 +278,7 @@ describe("red-team RFC 4180, adversarial, security, and SIMD boundary tests", ()
       lines.push(`${pad},"a""b${pad}日本語🚀\0",${i},${i % 2 === 0}`);
     }
     const medium = lines.join("\r\n") + "\r\n";
-    expect(CSV.parse(enc.encode(medium))).toEqual(CSV.parse(medium));
+    expect(CSV.parse(enc.encode(medium), { header: false })).toEqual(CSV.parse(medium, { header: false }));
 
     // Large >300KB buffer with multi-byte UTF-8 spanning the 256KB chunk boundary
     const chunkLine = '12345,"héllo 世界 🌍 ""test""",true,99.5\n';
@@ -287,9 +287,40 @@ describe("red-team RFC 4180, adversarial, security, and SIMD boundary tests", ()
     const largeBytes = enc.encode(large);
     expect(largeBytes.byteLength).toBeGreaterThan(300_000);
 
-    const resStr = CSV.parse(large);
-    const resBytes = CSV.parse(largeBytes);
+    const resStr = CSV.parse(large, { header: false });
+    const resBytes = CSV.parse(largeBytes, { header: false });
     expect(resBytes).toEqual(resStr);
-    expect(resBytes!.length).toBe(repeats);
+    expect(resBytes.length).toBe(repeats);
+  });
+
+  test("JIT column inference guards: late scientific numbers, headerless row-0 skip, and tail UTF-8 chunk transitions", () => {
+    // 1. Late scientific/decimal/signed values inside COL_STR & COL_MIXED after JIT compilation (>=12 rows)
+    const hdrRows = ["id,strCol,mixCol,numCol"];
+    for (let i = 0; i < 12; i++) {
+      hdrRows.push(`${i},abc${i},${i % 2 === 0 ? "001-555-0100" : String(i)},${i}.5`);
+    }
+    const edgeVals = ["1e-5", "12e-5", "123e-5", "-1e-5", "-12e-5", ".5", "+.5", "-.5", "1.", "+1-555-0199", "2026-12-04", "9ff9ac1234", "true", "false"];
+    for (let i = 0; i < edgeVals.length; i++) {
+      const v = edgeVals[i]!;
+      hdrRows.push(`${20 + i},${v},${v},${v}`);
+    }
+    const csvStr = hdrRows.join("\n") + "\n";
+    expect(CSV.parse(enc.encode(csvStr), { header: true, cast: true })).toEqual(
+      CSV.parse(csvStr, { header: true, cast: true })
+    );
+    // Repeat on quoted path and header: false (row 0 text + rows 1..12 numeric + late edge values)
+    const quotedRows = hdrRows.map((line, idx) => (idx === 1 ? line.replace(/^(\d+),/, '"$1",') : line));
+    const quotedCsv = quotedRows.join("\n") + "\n";
+    expect(CSV.parse(enc.encode(quotedCsv), { header: false, cast: true })).toEqual(
+      CSV.parse(quotedCsv, { header: false, cast: true })
+    );
+
+    // 2. Chunk 0 non-ASCII in block 0; chunk 1 pure ASCII in 64B SIMD blocks with UTF-8 only in final <64B tail
+    const headChunk = '1,"café",true\n'.repeat(20_000);
+    const tailChunk = "1,ascii_field_0123456789,42\n".repeat(400) + "9,tail_é_utf8,7\n";
+    const full = headChunk + tailChunk;
+    expect(CSV.parse(enc.encode(full), { header: false, cast: true })).toEqual(
+      CSV.parse(full, { header: false, cast: true })
+    );
   });
 });
