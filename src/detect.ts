@@ -116,6 +116,8 @@ function recordDelimiterLine(
 
 export function detectCellDelimiter(text: string, _lineDelimiter: string): string {
   const limit = Math.min(text.length, SAMPLE_BYTE_LIMIT);
+  // A sample with no alternative candidate can only score comma or fall back to it.
+  if (!/[;\t|^]/.test(text.slice(0, limit))) return ",";
   const totals = SCRATCH_TOTALS;
   const lineCounts = SCRATCH_LINE_COUNTS;
   const firstLineCounts = SCRATCH_FIRST_LINE_COUNTS;

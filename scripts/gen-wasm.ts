@@ -6,9 +6,11 @@
  * - Byte 0 (i32): hasNonAscii (0 or non-zero bitmask if any byte >= 0x80)
  * - Byte 4 (i32): hasQuotes   (0 or non-zero bitmask if any '"' appeared)
  * - Byte 64..262207: input chunk buffer (256 KiB)
- * - Byte 262208..1310719: structural tape Uint32Array (up to 262,144 events)
+ * - Byte 262208..1310783: structural tape Uint32Array (up to 262,144 events)
  *   Each u32 event = (pos << 2) | kind:
  *     0 = delim, 1 = '\n', 2 = '\r', 3 = '"'
+ * - Byte 1310784..1314879: one non-ASCII flag per 64-byte input block
+ * - Byte 1314880..1315135: structural kind lookup indexed by byte
  *
  * Exported function:
  *   scan(len: i32, delim: i32) -> eventCount: i32
@@ -60,7 +62,6 @@ const OP_ELSE = 0x05;
 const OP_END = 0x0b;
 const OP_BR = 0x0c;
 const OP_BR_IF = 0x0d;
-const OP_SELECT = 0x1b;
 const OP_LOCAL_GET = 0x20;
 const OP_LOCAL_SET = 0x21;
 const OP_LOCAL_TEE = 0x22;
@@ -102,8 +103,9 @@ const VOID = 0x40;
 
 export const INPUT_OFFSET = 64;
 export const TAPE_OFFSET = 262208;
-export const NON_ASCII_MAP_OFFSET = 1310720;
 export const CHUNK_SIZE = 262144;
+export const NON_ASCII_MAP_OFFSET = TAPE_OFFSET + CHUNK_SIZE * 4;
+const KIND_OFFSET = NON_ASCII_MAP_OFFSET + (CHUNK_SIZE >>> 6);
 
 export function buildWasmModule(): Uint8Array {
   // Params:
@@ -146,22 +148,22 @@ export function buildWasmModule(): Uint8Array {
   const localSet = (idx: number) => push(OP_LOCAL_SET, ...uleb(idx));
   const localTee = (idx: number) => push(OP_LOCAL_TEE, ...uleb(idx));
 
-  // Emit branchless kind from byte b (precedence: " > delim > \n > \r):
-  // select(3, select(0, select(1, 2, b == 10), b == delim), b == 34)
-  const emitBranchlessKind = () => {
-    i32Const(3);
-    i32Const(0);
-    i32Const(1);
-    i32Const(2);
+  // Only structural bytes reach the event loop. Ordinary delimiters already map
+  // to zero. Reset CR and LF before applying the caller's delimiter and quote precedence.
+  for (const [byte, kind] of [[10, 1], [13, 2]] as const) {
+    i32Const(byte);
+    i32Const(kind);
+    push(OP_I32_STORE8, 0x00, ...uleb(KIND_OFFSET));
+  }
+  localGet(1);
+  i32Const(0);
+  push(OP_I32_STORE8, 0x00, ...uleb(KIND_OFFSET));
+  i32Const(34);
+  i32Const(3);
+  push(OP_I32_STORE8, 0x00, ...uleb(KIND_OFFSET));
+  const emitKind = () => {
     localGet(11);
-    i32Const(10);
-    push(OP_I32_EQ, OP_SELECT);
-    localGet(11);
-    localGet(1);
-    push(OP_I32_EQ, OP_SELECT);
-    localGet(11);
-    i32Const(34);
-    push(OP_I32_EQ, OP_SELECT);
+    push(OP_I32_LOAD8_U, 0x00, ...uleb(KIND_OFFSET));
   };
 
   // Initialize splat vectors & pointers
@@ -321,7 +323,7 @@ export function buildWasmModule(): Uint8Array {
   localGet(7);
   i32Const(2);
   push(OP_I32_SHL);
-  emitBranchlessKind();
+  emitKind();
   push(OP_I32_OR);
   push(OP_I32_STORE, 0x02, 0x00);
 
@@ -420,7 +422,7 @@ export function buildWasmModule(): Uint8Array {
   localGet(7);
   i32Const(2);
   push(OP_I32_SHL);
-  emitBranchlessKind();
+  emitKind();
   push(OP_I32_OR);
   push(OP_I32_STORE, 0x02, 0x00);
 
