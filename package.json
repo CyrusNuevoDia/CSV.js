@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "description": "The simplest, fastest RFC 4180 CSV/TSV parser and encoder",
   "type": "module",
+  "sideEffects": false,
   "main": "./dist/index.cjs",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.mts",
@@ -15,6 +16,46 @@
       "require": {
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
+      }
+    },
+    "./parse": {
+      "import": {
+        "types": "./dist/parse.d.mts",
+        "default": "./dist/parse.mjs"
+      },
+      "require": {
+        "types": "./dist/parse.d.cts",
+        "default": "./dist/parse.cjs"
+      }
+    },
+    "./stringify": {
+      "import": {
+        "types": "./dist/stringify.d.mts",
+        "default": "./dist/stringify.mjs"
+      },
+      "require": {
+        "types": "./dist/stringify.d.cts",
+        "default": "./dist/stringify.cjs"
+      }
+    },
+    "./bytes": {
+      "import": {
+        "types": "./dist/bytes.d.mts",
+        "default": "./dist/bytes.mjs"
+      },
+      "require": {
+        "types": "./dist/bytes.d.cts",
+        "default": "./dist/bytes.cjs"
+      }
+    },
+    "./stream": {
+      "import": {
+        "types": "./dist/stream.d.mts",
+        "default": "./dist/stream.mjs"
+      },
+      "require": {
+        "types": "./dist/stream.d.cts",
+        "default": "./dist/stream.cjs"
       }
     },
     "./client": {
@@ -33,7 +74,7 @@
     "build": "tsdown",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
-    "bench": "bun run build && bun run scripts/run-bench.ts",
+    "bench": "bun run build && bun run scripts/benchmark/speed.ts",
     "gen:wasm": "bun run scripts/gen-wasm.ts",
     "changeset": "changeset",
     "version-packages": "changeset version",
