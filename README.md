@@ -1,6 +1,6 @@
 # supacsv
 
-**`supacsv` is the fastest CSV/TSV parser in JavaScript — up to 25× faster than the rest, crossing 1 GB/s on Bun and holding 60fps in Chrome with zero dependencies.**
+**`supacsv` is the fastest CSV/TSV library for JavaScript — up to 24× faster than the rest, crossing 1 GB/s on Bun and holding 60fps in Chrome with zero dependencies.**
 
 Zero dependencies, RFC 4180 CSV/TSV parsing, sync and async streaming, encoding, and inline WebAssembly SIMD128 acceleration for `Uint8Array` and `Buffer` inputs. Runs on Node, Bun, Deno, browsers, and edge runtimes.
 
@@ -8,7 +8,15 @@ Zero dependencies, RFC 4180 CSV/TSV parsing, sync and async streaming, encoding,
 
 ![CSV parsing: speed vs. peak RSS delta on Bun 1.4.5](assets/speed-vs-ram-bun.svg)
 
-See [BENCHMARKS.md](BENCHMARKS.md) for geometric-mean summaries, Node `v26.14.0` and Headless Chrome `158` charts, full tables from `3.8 KB` to `10M` rows (`1.65 GB`), and reproduction commands.
+| Mode | Bun `1.4.5` | Node `v26.14.0` | Chrome `158` |
+| --- | ---: | ---: | ---: |
+| `header: true, cast: false` | **2.2×–24.0×** faster | **2.0×–19.8×** faster | **1.3×–7.3×** faster |
+| `header: true, cast: true` | **2.9×–14.1×** faster | **4.5×–15.3×** faster | **1.8×–7.1×** faster |
+| `header: false, cast: false` | **1.9×–16.6×** faster | **1.6×–12.3×** faster | **1.2×–5.5×** faster |
+| `header: false, cast: true` | **3.1×–9.1×** faster | **3.8×–11.0×** faster | **1.7×–5.9×** faster |
+| `encode` (objects) | **3.4×–12.7×** faster | **2.5×–10.5×** faster | **1.7×–5.3×** faster |
+
+See [benchmarks/README.md](benchmarks/README.md) for parsing and encoding charts across Bun `1.4.5`, Node `v26.14.0`, and Headless Chrome `158`, methodology, `nodejs-polars` comparison, raw CSVs ([bun.csv](benchmarks/bun.csv), [node.csv](benchmarks/node.csv), [chrome.csv](benchmarks/chrome.csv)), and reproduction commands.
 
 ## Installation
 
@@ -54,16 +62,24 @@ const csvText = encode(rows, { header: true });
 
 ### Browser Web Worker client (`supacsv/client`)
 
-For browser file uploads (`File`, `Blob`, `Uint8Array`, or `string`), `supacsv/client` automatically parses files under `3 MB` inline on the main thread and offloads larger inputs to a warm singleton module Web Worker using zero-copy `ArrayBuffer` transfer:
+For browser file uploads and downloads, `supacsv/client` automatically parses files under `3 MB` inline on the main thread and offloads larger inputs to a warm multi-worker `File.slice()` pool. `encode()` accepts arrays, `Iterable`, or `AsyncIterable` of rows, offloads large batches to workers with zero-copy `ArrayBuffer` transfers, and returns a `Blob` (`text/csv` or `text/tab-separated-values`) without dropping 60fps UI frames:
 
 ```ts
-import { parse, stream, terminateWorker } from "supacsv/client";
+import { parse, stream, encode, terminateWorker } from "supacsv/client";
 
 const rows = await parse(file, { header: true }); // worker: "auto" (3 MB threshold)
 
 for await (const row of stream(file, { header: true, signal: controller.signal })) {
   // streams 2,000-row batches without blocking 60fps UI frames
 }
+
+const blob = await encode(rows, {
+  header: true,
+  onProgress: ({ completedRows, totalRows, encodedBytes, ratio }) => {
+    // smooth 60fps progress updates as workers finish chunks
+  },
+});
+const url = URL.createObjectURL(blob); // ready for <a download="export.csv">
 ```
 
 ## API
@@ -80,6 +96,7 @@ CSV.forEach<T = any>(data: string | Uint8Array | unknown[], optionsOrCallback, c
 // Browser client subpath ("supacsv/client")
 parse(input: File | Blob | Uint8Array | string, options?: ClientCSVOptions): Promise<...>
 stream(input: File | Blob | Uint8Array | string, options?: ClientCSVOptions, callback?): AsyncIterableIterator<...> | Promise<void>
+encode(data: readonly Row[] | CSVColumnarResult | Iterable<Row> | AsyncIterable<Row>, options?: ClientCSVOptions): Promise<Blob>
 terminateWorker(): void
 
 // Instance API (v3.6.4 compatible)
