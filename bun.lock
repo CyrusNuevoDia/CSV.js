@@ -17,6 +17,7 @@
         "fast-csv": "^5.0.8",
         "mitata": "^1.0.34",
         "neat-csv": "^7.0.0",
+        "nodejs-polars": "^0.26.2",
         "papaparse": "^5.5.2",
         "tsdown": "^0.23.7",
         "typescript": "^5.8.2",
@@ -197,6 +198,24 @@
     "mitata": ["mitata@1.0.34", "", {}, "sha512-Mc3zrtNBKIMeHSCQ0XqRLo1vbdIx1wvFV9c8NJAiyho6AjNfMY8bVhbS12bwciUdd1t4rj8099CH3N3NFahaUA=="],
 
     "neat-csv": ["neat-csv@7.0.0", "", { "dependencies": { "csv-parser": "^3.0.0", "get-stream": "^6.0.1" } }, "sha512-ZmiKZNkdqb6hrBU3lDHm52vWXs6CuFPfw6ZoJZNnY7IIpfA1fxM0UPPi+iQpqQo82qcLbsZPwLkQ1cdrMDtwwA=="],
+
+    "nodejs-polars": ["nodejs-polars@0.26.2", "", { "optionalDependencies": { "nodejs-polars-android-arm64": "0.26.2", "nodejs-polars-darwin-arm64": "0.26.2", "nodejs-polars-darwin-x64": "0.26.2", "nodejs-polars-linux-arm64-gnu": "0.26.2", "nodejs-polars-linux-arm64-musl": "0.26.2", "nodejs-polars-linux-x64-gnu": "0.26.2", "nodejs-polars-linux-x64-musl": "0.26.2", "nodejs-polars-win32-x64-msvc": "0.26.2" } }, "sha512-x2ccqHeSTETg2Xayz7xrfcm1mv3W3REporWo4xrAmmkooUy8/KHkK+LTV/wwOjXr8w1XZZBeiGztsn26eAypug=="],
+
+    "nodejs-polars-android-arm64": ["nodejs-polars-android-arm64@0.26.2", "", { "os": "android", "cpu": "arm64" }, "sha512-6Pfrn/CX8dc0sH0JiAFd3gW1ay/MjK6Ek//XEet9sQZuBxTEr2nlP41hk+AeaB3iyKLOAfF+/pGt+quuCzkVLA=="],
+
+    "nodejs-polars-darwin-arm64": ["nodejs-polars-darwin-arm64@0.26.2", "", { "os": "darwin", "cpu": "arm64" }, "sha512-K28lksS1cdzysjNQjTDrJUasctOn3G3O7TD34Z/6PmbBwFWUcOPWw7BTEpHJAgBQNKvmc9e2GnSslNhmHhDnIQ=="],
+
+    "nodejs-polars-darwin-x64": ["nodejs-polars-darwin-x64@0.26.2", "", { "os": "darwin", "cpu": "x64" }, "sha512-Td9aEYnCcgdwTxsiCs7IkgpGa0qwBMkEy78Hjr03QixU7AUJQMqYqxPcegr1eLcjM1ytqyWx8+NCyCqG/JckMw=="],
+
+    "nodejs-polars-linux-arm64-gnu": ["nodejs-polars-linux-arm64-gnu@0.26.2", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-qbGTVE+brVLL0J0+yhdfeIqWAv5Rl1lS62vxvJEF32juQcnC7h4TglHIex1Sjbe7OKTx7NPBDhvTto3jyPW6rg=="],
+
+    "nodejs-polars-linux-arm64-musl": ["nodejs-polars-linux-arm64-musl@0.26.2", "", { "os": "linux", "cpu": "arm64", "libc": "musl" }, "sha512-c1xY96tqj8eBVwgKRY4/monP8H9L/LrhR0gw39bDZiVNszAK6fYQK9YwVNlBXtWp/+rLSM1LDtCsQ86/UrIAAg=="],
+
+    "nodejs-polars-linux-x64-gnu": ["nodejs-polars-linux-x64-gnu@0.26.2", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-9Xj2Jjj9G2HS1irPmwadAKQLAchJ38oRHENtb6p7RRB7dzG9Lau1EltJ2saPYFm6KgRgXTNpWPZ3okGuazSiGQ=="],
+
+    "nodejs-polars-linux-x64-musl": ["nodejs-polars-linux-x64-musl@0.26.2", "", { "os": "linux", "cpu": "x64", "libc": "musl" }, "sha512-iVi/KZ0z7k+8tB/76BxLIhwJEZVkwK3WODyqLN6QbzTWtjMwkn3Ff/EPIeHrJg61PE0UsYMVKBj7yYpdc7Qj/g=="],
+
+    "nodejs-polars-win32-x64-msvc": ["nodejs-polars-win32-x64-msvc@0.26.2", "", { "os": "win32", "cpu": "x64" }, "sha512-h3Z5gW4h7qNk6TyTmnaxFlEXmT2qWSHADj7ioSYUrPzsnxO5dV/wnX3/zGEcqxtcmlIeZmtYW5cpM4hZAA1vgg=="],
 
     "obug": ["obug@3.0.0", "", {}, "sha512-5vvB5+W7ePv+p3uqxi+RcW1XAzLW0/hxt3/4X4Lc4qHudzOhmBiBwOY6DRob4WnanAEGvNcLjF+KNOufrUoEQw=="],
 

@@ -62,7 +62,9 @@ const LIB_META: Record<
   string,
   { mitataName: string; chartLabel: string; kind: "csvjs" | "other" }
 > = {
-  "csvjs-wasm": { mitataName: "supacsv (WASM)", chartLabel: "supacsv", kind: "csvjs" },
+  supacsv: { mitataName: "supacsv", chartLabel: "supacsv", kind: "csvjs" },
+  "csvjs-str": { mitataName: "supacsv", chartLabel: "supacsv", kind: "csvjs" },
+  "csvjs-wasm": { mitataName: "supacsv", chartLabel: "supacsv", kind: "csvjs" },
   d3: { mitataName: "d3-dsv", chartLabel: "d3-dsv", kind: "other" },
   papa: { mitataName: "PapaParse", chartLabel: "PapaParse", kind: "other" },
   csvparser: { mitataName: "csv-parser", chartLabel: "csv-parser", kind: "other" },
@@ -70,10 +72,11 @@ const LIB_META: Record<
   stdcsv: { mitataName: "@std/csv", chartLabel: "@std/csv", kind: "other" },
   csvsync: { mitataName: "csv (sync)", chartLabel: "csv", kind: "other" },
   fastcsv: { mitataName: "fast-csv", chartLabel: "fast-csv", kind: "other" },
+  polars: { mitataName: "nodejs-polars", chartLabel: "nodejs-polars", kind: "other" },
 };
 
 const ALL_INMEM_LIBS = [
-  "csvjs-wasm",
+  "supacsv",
   "d3",
   "papa",
   "csvparser",
@@ -81,10 +84,21 @@ const ALL_INMEM_LIBS = [
   "stdcsv",
   "csvsync",
   "fastcsv",
+  "polars",
+] as const;
+
+const ALL_ENCODE_LIBS = [
+  "supacsv",
+  "d3",
+  "papa",
+  "stdcsv",
+  "csvsync",
+  "fastcsv",
+  "polars",
 ] as const;
 
 const TRUE_STREAM_LIBS = [
-  "csvjs-wasm",
+  "supacsv",
   "papa",
   "csvparser",
   "stdcsv",
@@ -271,10 +285,10 @@ function renderPanel(
 
   // Candidate offset ring (near direct offsets first, then radial offsets for crowded clusters)
   const offsets: Array<{ dx: number; dy: number; anchor: "start" | "end" | "middle" }> = [
-    { dx: 8, dy: 3.5, anchor: "start" },
-    { dx: 8, dy: -6, anchor: "start" },
-    { dx: -8, dy: 3.5, anchor: "end" },
-    { dx: -8, dy: -6, anchor: "end" },
+    { dx: 12, dy: 3.5, anchor: "start" },
+    { dx: 12, dy: -7, anchor: "start" },
+    { dx: -12, dy: 3.5, anchor: "end" },
+    { dx: -12, dy: -7, anchor: "end" },
     { dx: 0, dy: -14, anchor: "middle" },
     { dx: 0, dy: 15, anchor: "middle" },
     { dx: 8, dy: 14, anchor: "start" },
@@ -506,10 +520,11 @@ function buildInMemPoints(
   mitataRows: MitataRow[],
   ramRows: RamRow[],
   groupPrefix: string,
-  filename: string
+  filename: string,
+  libs: readonly string[] = ALL_INMEM_LIBS
 ): Point[] {
   const pts: Point[] = [];
-  for (const libKey of ALL_INMEM_LIBS) {
+  for (const libKey of libs) {
     const meta = LIB_META[libKey]!;
     const speedRow = mitataRows.find(
       (r) => r.group === groupPrefix && r.name === meta.mitataName
@@ -564,41 +579,41 @@ function generateForRuntime(
   const csvPanels: PanelSpec[] = [
     {
       title: "iris.csv (small)",
-      subtitle: "3.8 KB · 150 rows · headers, cast: false",
+      subtitle: "3.8 KB · 150 rows · header: true, cast: false",
       points: buildInMemPoints(
         mitata,
         inmem,
-        "S1-CSV: iris.csv (3.8 KB) — parse (headers, cast: false)",
+        "S1-CSV: iris.csv (3.8 KB) — parse (header: true, cast: false)",
         "iris.csv"
       ),
     },
     {
       title: "titanic.csv (small, quoted)",
-      subtitle: "59 KB · 891 rows · headers, cast: false",
+      subtitle: "59 KB · 891 rows · header: true, cast: false",
       points: buildInMemPoints(
         mitata,
         inmem,
-        "S2-CSV: titanic.csv (59 KB) — parse (headers, cast: false)",
+        "S2-CSV: titanic.csv (59 KB) — parse (header: true, cast: false)",
         "titanic.csv"
       ),
     },
     {
       title: "diamonds.csv (medium)",
-      subtitle: "2.7 MB · 53,940 rows · headers, cast: false",
+      subtitle: "2.7 MB · 53,940 rows · header: true, cast: false",
       points: buildInMemPoints(
         mitata,
         inmem,
-        "M3-CSV: diamonds.csv (2.7 MB) — parse (headers, cast: false)",
+        "M3-CSV: diamonds.csv (2.7 MB) — parse (header: true, cast: false)",
         "diamonds.csv"
       ),
     },
     {
       title: "customers-100k.csv (large)",
-      subtitle: "16.9 MB · 100,000 rows · headers, cast: false",
+      subtitle: "16.9 MB · 100,000 rows · header: true, cast: false",
       points: buildInMemPoints(
         mitata,
         inmem,
-        "L3-CSV: customers-100k (16.9 MB) — parse (headers, cast: false)",
+        "L3-CSV: customers-100k (16.9 MB) — parse (header: true, cast: false)",
         "customers-100000.csv"
       ),
     },
@@ -625,6 +640,74 @@ function generateForRuntime(
     fs.writeFileSync(outPath, svg, "utf8");
     console.log(`wrote ${outPath}`);
   }
+}
+
+function generateEncodeForRuntime(
+  rt: "bun" | "node",
+  rtTitle: string,
+  mitataPath: string,
+  encodeRamPath: string
+): void {
+  if (!fs.existsSync(encodeRamPath)) return;
+  const mitata = readJson<{ results: MitataRow[] }>(mitataPath).results;
+  const encodeRam = readJsonl<RamRow>(encodeRamPath);
+
+  const encodePanels: PanelSpec[] = [
+    {
+      title: "iris.csv (small)",
+      subtitle: "3.8 KB · 150 rows · encode objects (header: true)",
+      points: buildInMemPoints(
+        mitata,
+        encodeRam,
+        "S1-CSV: iris.csv (3.8 KB) — encode (objects)",
+        "iris.csv",
+        ALL_ENCODE_LIBS
+      ),
+    },
+    {
+      title: "titanic.csv (small, quoted)",
+      subtitle: "59 KB · 891 rows · encode objects (header: true)",
+      points: buildInMemPoints(
+        mitata,
+        encodeRam,
+        "S2-CSV: titanic.csv (59 KB) — encode (objects)",
+        "titanic.csv",
+        ALL_ENCODE_LIBS
+      ),
+    },
+    {
+      title: "diamonds.csv (medium)",
+      subtitle: "2.7 MB · 53,940 rows · encode objects (header: true)",
+      points: buildInMemPoints(
+        mitata,
+        encodeRam,
+        "M3-CSV: diamonds.csv (2.7 MB) — encode (objects)",
+        "diamonds.csv",
+        ALL_ENCODE_LIBS
+      ),
+    },
+    {
+      title: "customers-100k.csv (large)",
+      subtitle: "16.9 MB · 100,000 rows · encode objects (header: true)",
+      points: buildInMemPoints(
+        mitata,
+        encodeRam,
+        "L3-CSV: customers-100k (16.9 MB) — encode (objects)",
+        "customers-100000.csv",
+        ALL_ENCODE_LIBS
+      ),
+    },
+  ];
+
+  const svg = renderGridSvg(
+    `CSV encoding: speed vs. peak RSS Δ (${rtTitle})`,
+    "Apple M3 Max (arm64) · Throughput from mitata p50 · Peak RSS Δ from isolated subprocesses",
+    encodePanels,
+    2
+  );
+  const outPath = path.join(outDir, `encode-speed-vs-ram-${rt}.svg`);
+  fs.writeFileSync(outPath, svg, "utf8");
+  console.log(`wrote ${outPath}`);
 }
 
 interface ChromeBenchRow {
@@ -666,7 +749,7 @@ function generateForChrome(chromeJsonPath: string): void {
       const isOurs = r.mode.startsWith("supacsv");
       return {
         key: r.mode,
-        label: r.mode,
+        label: isOurs ? "supacsv/client" : r.mode,
         speed,
         rss: Number(r.maxFrameDeltaMs.toFixed(1)),
         kind: isOurs ? "csvjs" : "other",
@@ -694,6 +777,62 @@ function generateForChrome(chromeJsonPath: string): void {
   console.log(`wrote ${outPath}`);
 }
 
+function generateEncodeForChrome(chromeEncodeJsonPath: string): void {
+  const payload = readJson<{ userAgent: string; results: ChromeBenchRow[] }>(chromeEncodeJsonPath);
+  const byDataset = new Map<string, ChromeBenchRow[]>();
+  for (const r of payload.results) {
+    const list = byDataset.get(r.dataset);
+    if (list) list.push(r);
+    else byDataset.set(r.dataset, [r]);
+  }
+
+  const meta: Array<{ file: string; title: string; subtitle: string }> = [
+    { file: "iris.csv", title: "iris.csv (small)", subtitle: "3.8 KB · 150 rows · inline" },
+    { file: "titanic.csv", title: "titanic.csv (small, quoted)", subtitle: "59 KB · 891 rows · inline" },
+    { file: "diamonds.csv", title: "diamonds.csv (medium)", subtitle: "2.6 MB · 53,940 rows · Web Worker pool" },
+    { file: "airports.csv", title: "airports.csv (UTF-8)", subtitle: "12.2 MB · 86,436 rows · Web Worker pool" },
+    { file: "customers-100000.csv", title: "customers-100k.csv (large)", subtitle: "16.5 MB · 100,000 rows · Web Worker pool" },
+    { file: "customers-100000.tsv", title: "customers-100k.tsv (large TSV)", subtitle: "16.4 MB · 100,000 rows · Web Worker pool" },
+  ];
+
+  const panels: PanelSpec[] = [];
+  for (const m of meta) {
+    const rows = byDataset.get(m.file);
+    if (!rows || rows.length === 0) continue;
+    const points: Point[] = rows.map((r) => {
+      const mb = r.sizeBytes / (1024 * 1024);
+      const speed = Number((mb / (r.wallMs / 1000)).toFixed(1));
+      const isOurs = r.mode.startsWith("supacsv");
+      return {
+        key: r.mode,
+        label: isOurs ? "supacsv/client" : r.mode,
+        speed,
+        rss: Number(r.maxFrameDeltaMs.toFixed(1)),
+        kind: isOurs ? "csvjs" : "other",
+        stalled: !isOurs && r.maxFrameDeltaMs > 17.0,
+      };
+    });
+    panels.push({
+      title: m.title,
+      subtitle: m.subtitle,
+      points,
+      yLabel: "Max rAF (ms) · smoother →",
+      rafThreshold: 16.7,
+    });
+  }
+
+  const svg = renderGridSvg(
+    "Browser encoding: speed vs. UI frame stall (Chrome 158)",
+    "Apple M3 Max (arm64) · encode objects to Blob (header: true) · Red points drop 60fps frames (> 16.7 ms max rAF)",
+    panels,
+    2,
+    "↗ Top-right = faster & 60fps smooth"
+  );
+  const outPath = path.join(outDir, "encode-speed-vs-ram-chrome.svg");
+  fs.writeFileSync(outPath, svg, "utf8");
+  console.log(`wrote ${outPath}`);
+}
+
 if (import.meta.main) {
   if (fs.existsSync(path.join(dataDir, "mitata-bun.json"))) {
     generateForRuntime(
@@ -703,6 +842,12 @@ if (import.meta.main) {
       path.join(dataDir, "ram-inmem-bun.jsonl"),
       path.join(dataDir, "ram-stream-bun.jsonl"),
       path.join(dataDir, "ram-10m-bun.jsonl")
+    );
+    generateEncodeForRuntime(
+      "bun",
+      "Bun 1.4.5",
+      path.join(dataDir, "mitata-bun.json"),
+      path.join(dataDir, "ram-encode-bun.jsonl")
     );
   }
 
@@ -715,9 +860,19 @@ if (import.meta.main) {
       path.join(dataDir, "ram-stream-node.jsonl"),
       path.join(dataDir, "ram-10m-node.jsonl")
     );
+    generateEncodeForRuntime(
+      "node",
+      "Node v26.14.0",
+      path.join(dataDir, "mitata-node.json"),
+      path.join(dataDir, "ram-encode-node.jsonl")
+    );
   }
 
   if (fs.existsSync(path.join(dataDir, "chrome-bench.json"))) {
     generateForChrome(path.join(dataDir, "chrome-bench.json"));
+  }
+
+  if (fs.existsSync(path.join(dataDir, "chrome-encode.json"))) {
+    generateEncodeForChrome(path.join(dataDir, "chrome-encode.json"));
   }
 }

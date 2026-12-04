@@ -145,9 +145,10 @@ async function buildBenchBundle(): Promise<void> {
   fs.mkdirSync(path.dirname(compEntry), { recursive: true });
   fs.writeFileSync(
     compEntry,
-    `export { csvParse as d3CsvParse, tsvParse as d3TsvParse } from "d3-dsv";
-export { parse as stdCsvParse } from "@std/csv";
+    `export { csvParse as d3CsvParse, tsvParse as d3TsvParse, csvParseRows as d3CsvParseRows, tsvParseRows as d3TsvParseRows, csvFormat as d3CsvFormat, tsvFormat as d3TsvFormat, autoType as d3AutoType } from "d3-dsv";
+export { parse as stdCsvParse, stringify as stdCsvStringify } from "@std/csv";
 export { parse as csvSyncParse } from "csv-parse/browser/esm/sync";
+export { stringify as csvSyncStringify } from "csv-stringify/browser/esm/sync";
 `,
     "utf8"
   );
@@ -173,8 +174,8 @@ export { parse as csvSyncParse } from "csv-parse/browser/esm/sync";
 </head>
 <body>
   <script type="module">
-    import { parse, stream, terminateWorker } from "/client.mjs";
-    import { d3CsvParse, d3TsvParse, stdCsvParse, csvSyncParse } from "/competitors.mjs";
+    import { parse, stream, encode, terminateWorker } from "/client.mjs";
+    import { d3CsvParse, d3TsvParse, d3CsvParseRows, d3TsvParseRows, d3CsvFormat, d3TsvFormat, d3AutoType, stdCsvParse, stdCsvStringify, csvSyncParse, csvSyncStringify } from "/competitors.mjs";
 
     const DATASETS = [
       "iris.csv",
@@ -252,12 +253,12 @@ export { parse as csvSyncParse } from "csv-parse/browser/esm/sync";
       };
     }
 
-    function parsePapa(file, worker, delim) {
+    function parsePapa(file, worker, delim, header, cast) {
       return new Promise((resolve, reject) => {
         window.Papa.parse(file, {
-          header: true,
+          header,
           delimiter: delim,
-          dynamicTyping: false,
+          dynamicTyping: cast,
           skipEmptyLines: true,
           worker,
           complete: (res) => resolve(res.data.length),
@@ -266,8 +267,9 @@ export { parse as csvSyncParse } from "csv-parse/browser/esm/sync";
       });
     }
 
-    window.__runBench = async () => {
+    window.__runBench = async (allowedLibs, header = false, cast = true) => {
       const results = [];
+      const libOn = (k) => !allowedLibs || allowedLibs.includes(k);
 
       for (const name of DATASETS) {
         const resp = await fetch("/datasets/" + name);
@@ -277,65 +279,164 @@ export { parse as csvSyncParse } from "csv-parse/browser/esm/sync";
         const delim = isTsv ? "\\t" : ",";
         const makeFile = () => new File([buf], name, { type: isTsv ? "text/tab-separated-values" : "text/csv" });
         const warmRuns = sizeBytes > 5 * 1024 * 1024 ? 3 : 5;
-        const supaOpts = { header: true, cast: false, cellDelimiter: delim };
+        const supaOpts = { header, cast, cellDelimiter: delim };
 
-        // 1. supacsv/client (auto: inline < 3 MB, warm Web Worker stream >= 3 MB)
-        const usesWorker = sizeBytes >= 3 * 1024 * 1024;
-        if (!usesWorker) {
-          await parse(makeFile(), { ...supaOpts, worker: "auto" }); // JIT warm
-          const res = await runMedian(warmRuns, async () => {
-            const rows = await parse(makeFile(), { ...supaOpts, worker: "auto" });
-            return rows.length;
-          });
-          results.push({ dataset: name, sizeBytes, mode: "supacsv/client", worker: false, ...res });
-        } else {
-          // Warm singleton worker once
-          await stream(makeFile(), { ...supaOpts, worker: "auto" }, () => {});
-          const res = await runMedian(warmRuns, async () => {
-            let count = 0;
-            await stream(makeFile(), { ...supaOpts, worker: "auto" }, () => {
-              count++;
+        // 1. supacsv/client (auto: inline < 3 MB, warm Web Worker pool >= 3 MB)
+        if (libOn("supacsv")) {
+          const usesWorker = sizeBytes >= 3 * 1024 * 1024;
+          if (!usesWorker) {
+            const warmups = sizeBytes < 500 * 1024 ? 5 : 2;
+            for (let w = 0; w < warmups; w++) {
+              await parse(makeFile(), { ...supaOpts, worker: "auto" }); // JIT + WASM tier-up
+            }
+            const res = await runMedian(warmRuns, async () => {
+              const rows = await parse(makeFile(), { ...supaOpts, worker: "auto" });
+              return rows.length;
             });
-            return count;
-          });
-          results.push({ dataset: name, sizeBytes, mode: "supacsv/client (worker)", worker: true, ...res });
+            results.push({ dataset: name, sizeBytes, mode: "supacsv/client", worker: false, ...res });
+          } else {
+            // Warm worker pool once
+            await stream(makeFile(), { ...supaOpts, worker: "auto" }, () => {});
+            const res = await runMedian(warmRuns, async () => {
+              let count = 0;
+              await stream(makeFile(), { ...supaOpts, worker: "auto" }, () => {
+                count++;
+              });
+              return count;
+            });
+            results.push({ dataset: name, sizeBytes, mode: "supacsv/client (worker)", worker: true, ...res });
+          }
+          terminateWorker();
         }
 
-        terminateWorker();
-
         // 2. d3-dsv (main thread)
-        const d3Parse = isTsv ? d3TsvParse : d3CsvParse;
-        d3Parse(await makeFile().text()); // JIT warm
-        const d3Main = await runMedian(warmRuns, async () => {
-          const rows = d3Parse(await makeFile().text());
-          return rows.length;
-        });
-        results.push({ dataset: name, sizeBytes, mode: "d3-dsv", worker: false, ...d3Main });
+        if (libOn("d3")) {
+          const d3Parse = header
+            ? isTsv ? d3TsvParse : d3CsvParse
+            : isTsv ? d3TsvParseRows : d3CsvParseRows;
+          const conv = cast ? d3AutoType : undefined;
+          const warmups = sizeBytes < 500 * 1024 ? 5 : 2;
+          for (let w = 0; w < warmups; w++) d3Parse(await makeFile().text(), conv);
+          const d3Main = await runMedian(warmRuns, async () => {
+            const rows = d3Parse(await makeFile().text(), conv);
+            return rows.length;
+          });
+          results.push({ dataset: name, sizeBytes, mode: "d3-dsv", worker: false, ...d3Main });
+        }
 
-        // 3. PapaParse (main thread)
-        await parsePapa(makeFile(), false, delim); // JIT warm
-        const papaMain = await runMedian(warmRuns, () => parsePapa(makeFile(), false, delim));
-        results.push({ dataset: name, sizeBytes, mode: "PapaParse (main)", worker: false, ...papaMain });
+        // 3. PapaParse (main thread) & 4. PapaParse (worker: true)
+        if (libOn("papa")) {
+          const warmups = sizeBytes < 500 * 1024 ? 3 : 1;
+          for (let w = 0; w < warmups; w++) await parsePapa(makeFile(), false, delim, header, cast);
+          const papaMain = await runMedian(warmRuns, () => parsePapa(makeFile(), false, delim, header, cast));
+          results.push({ dataset: name, sizeBytes, mode: "PapaParse (main)", worker: false, ...papaMain });
 
-        // 4. PapaParse (worker: true)
-        const papaWorker = await runMedian(Math.min(warmRuns, 3), () => parsePapa(makeFile(), true, delim));
-        results.push({ dataset: name, sizeBytes, mode: "PapaParse (worker)", worker: true, ...papaWorker });
+          const papaWorker = await runMedian(Math.min(warmRuns, 3), () => parsePapa(makeFile(), true, delim, header, cast));
+          results.push({ dataset: name, sizeBytes, mode: "PapaParse (worker)", worker: true, ...papaWorker });
+        }
 
-        // 5. @std/csv (main thread)
-        stdCsvParse(await makeFile().text(), { skipFirstRow: true, separator: delim }); // JIT warm
-        const stdMain = await runMedian(Math.min(warmRuns, 3), async () => {
-          const rows = stdCsvParse(await makeFile().text(), { skipFirstRow: true, separator: delim });
-          return rows.length;
-        });
-        results.push({ dataset: name, sizeBytes, mode: "@std/csv", worker: false, ...stdMain });
+        // 5. @std/csv (main thread, string-only)
+        if (!cast && libOn("stdcsv")) {
+          stdCsvParse(await makeFile().text(), { skipFirstRow: header, separator: delim }); // JIT warm
+          const stdMain = await runMedian(Math.min(warmRuns, 3), async () => {
+            const rows = stdCsvParse(await makeFile().text(), { skipFirstRow: header, separator: delim });
+            return rows.length;
+          });
+          results.push({ dataset: name, sizeBytes, mode: "@std/csv", worker: false, ...stdMain });
+        }
 
         // 6. csv (csv-parse/browser/esm/sync, main thread)
-        csvSyncParse(await makeFile().text(), { columns: true, delimiter: delim }); // JIT warm
-        const csvSyncMain = await runMedian(Math.min(warmRuns, 3), async () => {
-          const rows = csvSyncParse(await makeFile().text(), { columns: true, delimiter: delim });
-          return rows.length;
-        });
-        results.push({ dataset: name, sizeBytes, mode: "csv", worker: false, ...csvSyncMain });
+        if (libOn("csv")) {
+          csvSyncParse(await makeFile().text(), { columns: header, delimiter: delim, cast }); // JIT warm
+          const csvSyncMain = await runMedian(Math.min(warmRuns, 3), async () => {
+            const rows = csvSyncParse(await makeFile().text(), { columns: header, delimiter: delim, cast });
+            return rows.length;
+          });
+          results.push({ dataset: name, sizeBytes, mode: "csv", worker: false, ...csvSyncMain });
+        }
+      }
+
+      return {
+        userAgent: navigator.userAgent,
+        results,
+      };
+    };
+
+    window.__runEncodeBench = async (allowedLibs) => {
+      const results = [];
+      const libOn = (k) => !allowedLibs || allowedLibs.includes(k);
+
+      for (const name of DATASETS) {
+        const resp = await fetch("/datasets/" + name);
+        const buf = await resp.arrayBuffer();
+        const sizeBytes = buf.byteLength;
+        const isTsv = name.endsWith(".tsv");
+        const delim = isTsv ? "\\t" : ",";
+        const mime = isTsv ? "text/tab-separated-values;charset=utf-8" : "text/csv;charset=utf-8";
+        const file = new File([buf], name, { type: mime });
+        const rows = await parse(file, { header: true, cast: true, cellDelimiter: delim, worker: false });
+        const cols = Object.keys(rows[0]);
+        const warmRuns = sizeBytes > 5 * 1024 * 1024 ? 3 : 5;
+        const warmups = sizeBytes < 500 * 1024 ? 5 : 2;
+
+        // 1. supacsv/client encode() -> Promise<Blob> (auto: inline < 4k rows / 512 KB, 4-worker pool >= threshold)
+        if (libOn("supacsv")) {
+          const usesWorker = rows.length >= 4000 || sizeBytes >= 512 * 1024;
+          for (let w = 0; w < warmups; w++) {
+            await encode(rows, { header: true, cellDelimiter: delim, lineDelimiter: "\\n", worker: "auto" });
+          }
+          const res = await runMedian(warmRuns, async () => {
+            const blob = await encode(rows, { header: true, cellDelimiter: delim, lineDelimiter: "\\n", worker: "auto" });
+            return blob.size;
+          });
+          results.push({ dataset: name, sizeBytes, mode: "supacsv/client", worker: usesWorker, ...res, rows: rows.length });
+          terminateWorker();
+        }
+
+        // 2. d3-dsv (main thread + Blob wrap)
+        if (libOn("d3")) {
+          const fmt = isTsv ? d3TsvFormat : d3CsvFormat;
+          for (let w = 0; w < warmups; w++) new Blob([fmt(rows)], { type: mime });
+          const res = await runMedian(warmRuns, async () => {
+            const blob = new Blob([fmt(rows)], { type: mime });
+            return blob.size;
+          });
+          results.push({ dataset: name, sizeBytes, mode: "d3-dsv", worker: false, ...res, rows: rows.length });
+        }
+
+        // 3. @std/csv (main thread + Blob wrap)
+        if (libOn("stdcsv")) {
+          for (let w = 0; w < Math.min(warmups, 2); w++) {
+            new Blob([stdCsvStringify(rows, { columns: cols, separator: delim })], { type: mime });
+          }
+          const res = await runMedian(Math.min(warmRuns, 3), async () => {
+            const blob = new Blob([stdCsvStringify(rows, { columns: cols, separator: delim })], { type: mime });
+            return blob.size;
+          });
+          results.push({ dataset: name, sizeBytes, mode: "@std/csv", worker: false, ...res, rows: rows.length });
+        }
+
+        // 4. PapaParse (main thread + Blob wrap)
+        if (libOn("papa")) {
+          for (let w = 0; w < Math.min(warmups, 2); w++) {
+            new Blob([window.Papa.unparse(rows, { header: true, delimiter: delim, newline: "\\n" })], { type: mime });
+          }
+          const res = await runMedian(Math.min(warmRuns, 3), async () => {
+            const blob = new Blob([window.Papa.unparse(rows, { header: true, delimiter: delim, newline: "\\n" })], { type: mime });
+            return blob.size;
+          });
+          results.push({ dataset: name, sizeBytes, mode: "PapaParse", worker: false, ...res, rows: rows.length });
+        }
+
+        // 5. csv (csv-stringify/browser/esm/sync, main thread + Blob wrap)
+        if (libOn("csv")) {
+          new Blob([csvSyncStringify(rows, { header: true, delimiter: delim })], { type: mime });
+          const res = await runMedian(Math.min(warmRuns, 3), async () => {
+            const blob = new Blob([csvSyncStringify(rows, { header: true, delimiter: delim })], { type: mime });
+            return blob.size;
+          });
+          results.push({ dataset: name, sizeBytes, mode: "csv", worker: false, ...res, rows: rows.length });
+        }
       }
 
       return {
@@ -440,6 +541,34 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const jsonIdx = args.indexOf("--json");
   const jsonPath = jsonIdx !== -1 ? args[jsonIdx + 1] : undefined;
+  const header = !args.includes("--no-header");
+  const cast = args.includes("--cast");
+  const isEncode = args.includes("--encode");
+  let libFilterRaw: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--lib" && i + 1 < args.length) libFilterRaw = args[++i];
+    else if (args[i]!.startsWith("--lib=")) libFilterRaw = args[i]!.slice(6);
+  }
+  const allowedLibs: string[] | null = (() => {
+    if (!libFilterRaw || libFilterRaw.trim() === "*" || libFilterRaw.trim().toLowerCase() === "all") return null;
+    const map: Record<string, string> = {
+      supacsv: "supacsv",
+      "supacsv/client": "supacsv",
+      csvjs: "supacsv",
+      d3: "d3",
+      "d3-dsv": "d3",
+      papa: "papa",
+      papaparse: "papa",
+      stdcsv: "stdcsv",
+      "@std/csv": "stdcsv",
+      csv: "csv",
+      csvsync: "csv",
+    };
+    return libFilterRaw
+      .split(",")
+      .map((s) => map[s.trim().toLowerCase()] ?? s.trim().toLowerCase())
+      .filter(Boolean);
+  })();
 
   const chromeBin = findChromeBinary();
   await buildBenchBundle();
@@ -500,7 +629,9 @@ async function main(): Promise<void> {
     await loadPromise;
 
     const evalRes = await cdp.send("Runtime.evaluate", {
-      expression: "window.__runBench()",
+      expression: isEncode
+        ? `window.__runEncodeBench(${JSON.stringify(allowedLibs)})`
+        : `window.__runBench(${JSON.stringify(allowedLibs)}, ${JSON.stringify(header)}, ${JSON.stringify(cast)})`,
       awaitPromise: true,
       returnByValue: true,
     });

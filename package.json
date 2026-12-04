@@ -75,6 +75,7 @@
     "fast-csv": "^5.0.8",
     "mitata": "^1.0.34",
     "neat-csv": "^7.0.0",
+    "nodejs-polars": "^0.26.2",
     "papaparse": "^5.5.2",
     "tsdown": "^0.23.7",
     "typescript": "^5.8.2"
