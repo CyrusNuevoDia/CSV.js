@@ -42,6 +42,55 @@ describe("client parse & stream inputs", () => {
     expect(await parse(file, { header: true, worker: false })).toEqual(expected);
   });
 
+  test.each([
+    ["\r", "a,b,c\r1,2,3\r\"x,y\",q,z\r", "rows"],
+    ['"', 'a,b\ntext"before,data\nrow,"x"tail\n', "rows"],
+    ["\n", "a,b,c\n1,2,3\n\"x,y\",q,z\n", "columns"],
+  ] as const)("preserves byte parsing with %j as the cell delimiter", async (cellDelimiter, record, layout) => {
+    const bytes = new TextEncoder().encode(record.repeat(Math.ceil(9000 / record.length)));
+    const options = { cellDelimiter, layout, cast: false };
+    const actual = await parse(new Blob([bytes]), options);
+    const expected = CSV.parse(bytes, options);
+    expect(actual.length).toBe(expected.length);
+    expect(actual).toEqual(expected);
+  });
+
+  test("detects delimiters in bytes when UTF-8 spans the detection window", async () => {
+    const bytes = new TextEncoder().encode("é".repeat(4500) + ";right\nx;y\n");
+    bytes[bytes.length - 2] = 0xff;
+    const options = { cast: false };
+    expect(await parse(new Blob([bytes]), options)).toEqual(CSV.parse(bytes, options));
+  });
+
+  test("preserves a second BOM before a quoted inline header", async () => {
+    const record = "1,2,3," + "x".repeat(2048) + "\n";
+    const bytes = new TextEncoder().encode('\uFEFF\uFEFF"a,b",c\n' + record.repeat(130));
+    for (const cast of [false, true]) {
+      const options = { header: true, cast };
+      expect(await parse(new Blob([bytes]), options)).toEqual(CSV.parse(bytes, options));
+    }
+  });
+
+  test("keeps explicit stream headers fixed across bundled worker batches", async () => {
+    const client: typeof import("../src/client") = await import(new URL("../dist/client.mjs", import.meta.url).href);
+    const header = ["id", "text"];
+    const bytes = new TextEncoder().encode(("1," + "x".repeat(400) + "\n").repeat(8192));
+    const options = { header, cast: false };
+    const expected = CSV.parse(bytes, { ...options, limit: 1 })[0];
+    let count = 0;
+    let last: unknown;
+    try {
+      await client.stream(new Blob([bytes]), options, row => {
+        if (count++ === 0) header[0] = "changed";
+        last = row;
+      });
+      expect(count).toBe(8192);
+      expect(last).toEqual(expected);
+    } finally {
+      client.terminateWorker();
+    }
+  });
+
   test("streams string, Uint8Array, Blob, and File in both for-await and callback modes", async () => {
     const expected = CSV.parse(SAMPLE_CSV, { header: true });
     const bytes = new TextEncoder().encode(SAMPLE_CSV);
@@ -603,6 +652,141 @@ describe("multi-worker File.slice() pool", () => {
   });
 });
 
+describe("client worker transport regressions", () => {
+  const worker = { worker: true, workerUrl: WORKER_URL } as const;
+
+  test("a paused consumer holds the pool until the last slice is delivered", async () => {
+    const count = 115_000;
+    const record = "one,two,three,4,5,6,seven,eight,nine,10";
+    const file = new Blob([(record + "\n").repeat(count)]);
+    let received = 0;
+    for await (const row of stream(file, { ...worker, cast: false, idleTimeoutMs: 0 })) {
+      received++;
+      if (received === 1) await Bun.sleep(120);
+      if (received === count) expect(row.join(",")).toBe(record);
+    }
+    expect(received).toBe(count);
+  });
+
+  test("abort and callback errors stop delivery inside a worker batch", async () => {
+    const file = new Blob([generateLargeCSV(4 * 1024 * 1024)]);
+    const signal = new AbortController();
+    let received = 0;
+    await expect(stream(file, { ...worker, signal: signal.signal }, () => {
+      if (++received === 3) signal.abort();
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(received).toBe(3);
+
+    const inFlight = new AbortController();
+    const reason = new Error("cancel this parse");
+    const reading = parse(file, { ...worker, signal: inFlight.signal });
+    const timer = setTimeout(() => inFlight.abort(reason), 2);
+    try {
+      await expect(reading).rejects.toBe(reason);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const failure = new Error("consumer stopped");
+    received = 0;
+    await expect(stream(file, { workerUrl: WORKER_URL }, () => {
+      if (++received === 3) throw failure;
+    })).rejects.toBe(failure);
+    expect(received).toBe(3);
+    expect(await parse(SAMPLE_TSV, worker)).toEqual(CSV.parse(SAMPLE_TSV));
+  });
+
+  test("transfers only the input view and keeps its caller-owned backing buffer intact", async () => {
+    for (const text of [SAMPLE_CSV, generateLargeCSV(3.2 * 1024 * 1024)]) {
+      const parent = Buffer.from("prefix" + text + "suffix");
+      const view = parent.subarray(6, parent.length - 6);
+      const expected = CSV.parse(view, { header: true });
+      const actual = await parse(view, { ...worker, header: true });
+      expect(actual).toEqual(expected);
+      expect(parent.toString("utf8", 0, 6)).toBe("prefix");
+      expect(parent.toString("utf8", parent.length - 6)).toBe("suffix");
+      expect(view.toString()).toBe(text);
+    }
+  });
+
+  test("pooled columns preserve wide strings, embedded NUL and mixed dictionary values", async () => {
+    const padding = "é".repeat(270);
+    const rows = ["__proto__,label,text,mixed,numeric"];
+    for (let i = 0; i < 12_000; i++) {
+      const label = i < 6_000 ? "repeat" : "label-" + i;
+      const mixed = ["0", "-0", "one", "true"][i % 4];
+      rows.push(`${i},${label},${padding}\0🌲${i},${mixed},${i % 2 ? "-0" : "0"}`);
+    }
+    const data = new TextEncoder().encode(rows.join("\n"));
+    const core = { header: true, cast: true, layout: "columns" } as const;
+    const expected = CSV.parse(data, core);
+    const actual = await parse(new Blob([data]), { ...core, ...worker });
+    expect(Object.hasOwn(actual, "__proto__")).toBe(true);
+    expect<unknown>(actual).toEqual(expected);
+  });
+
+  test("a BOM after the header cannot turn literal quotes into a multiline field", async () => {
+    const large = "0,1," + "p".repeat(130) + "\n";
+    const text = 'a,b,c\n\uFEFF"multi\nline",b,c\n' + large.repeat(24_500);
+    const bytes = new TextEncoder().encode(text);
+    const file = new Blob([bytes]);
+    const core = { header: true, cast: false } as const;
+    const expected = CSV.parse(bytes, core);
+    expect(await parse(file, { ...worker, ...core })).toEqual(expected);
+    const columns = { ...core, layout: "columns" } as const;
+    expect<unknown>(await parse(file, { ...worker, ...columns })).toEqual(CSV.parse(bytes, columns));
+    const streamed: unknown[] = [];
+    await stream(file, { ...worker, ...core }, row => streamed.push(row));
+    expect(streamed).toEqual(expected);
+  });
+
+  test("streams small byte inputs with the same field-level BOM semantics as parse", async () => {
+    const bytes = new TextEncoder().encode("id,value\n" + "1,façade,\uFEFFvalue\n".repeat(300));
+    const expected = CSV.parse(bytes, { cast: false });
+    for (const options of [{ worker: false } as const, worker]) {
+      const received: unknown[] = [];
+      await stream(new Blob([bytes]), { ...options, cast: false }, row => received.push(row));
+      expect(received).toEqual(expected);
+      const iterated: unknown[] = [];
+      for await (const row of stream(bytes, { ...options, cast: false })) iterated.push(row);
+      expect(iterated).toEqual(expected);
+    }
+  });
+
+  test("custom byte separators retain field BOM and skip semantics across streamed chunks", async () => {
+    const input = new TextEncoder().encode("ignore||a@@b||" + '1@@"\uFEFFé||note"||'.repeat(8_000));
+    for (const options of [{ worker: false } as const, worker]) {
+      const core = { header: true, cast: false, cellDelimiter: "@@", lineDelimiter: "||", skip: 1 } as const;
+      const expected = CSV.parse(input, core);
+      const rows: unknown[] = [];
+      await stream(new Blob([input]), { ...options, ...core }, (row) => rows.push(row));
+      expect(rows).toEqual(expected);
+    }
+  });
+
+  test("whitespace-only spans of a nonblank file retain their rows across worker ranges", async () => {
+    const bytes = new TextEncoder().encode("x\n" + (" ".repeat(150) + "\n").repeat(23_000) + "z\n");
+    const input = new Blob([bytes]);
+    const core = { header: true, cast: false } as const;
+    const expected = CSV.parse(bytes, core);
+    expect(await parse(input, { ...core, ...worker })).toEqual(expected);
+    const columns = { ...core, layout: "columns" } as const;
+    expect<unknown>(await parse(input, { ...columns, ...worker })).toEqual(CSV.parse(bytes, columns));
+    const rows: unknown[] = [];
+    await stream(input, { ...core, ...worker }, row => rows.push(row));
+    expect(rows).toEqual(expected);
+  });
+
+  test("singleton workers detect delimiters from the same bytes as CSV.parse", async () => {
+    const data = new TextEncoder().encode("é".repeat(5_000) + ";b\n" + "x;y\n".repeat(15_000));
+    const expected = CSV.parse(data, { cast: false });
+    expect(await parse(data, { ...worker, cast: false })).toEqual(expected);
+    const rows: unknown[] = [];
+    await stream(data, { ...worker, cast: false }, row => rows.push(row));
+    expect(rows).toEqual(expected);
+  });
+});
+
 describe("client encode() returning Promise<Blob>", () => {
   test("encodes arrays of objects and arrays with exact CSV.encode parity and MIME types", async () => {
     const objects = [
@@ -968,5 +1152,295 @@ describe("client encode() returning Promise<Blob>", () => {
       onProgress: (p) => asyncEvents.push(p),
     });
     assertMonotonic(asyncEvents, 3200, asyncBlob.size, false);
+  });
+});
+
+test("the bundled row pool preserves strings, casts, and exceptional batches in file order", async () => {
+  const client: typeof import("../src/client") = await import(new URL("../dist/client.mjs", import.meta.url).href);
+  const padding = "x".repeat(256);
+  const lines = ["\uFEFFid,name,name,#40,active,text"];
+  for (let i = 0; i < 13_000; i++) {
+    const text = i % 2 ? `"é🌲\0${padding}, ""${i}"""` : `${padding}\uFEFF${i}`;
+    lines.push(`${i},left,right,"42",${i % 2 ? "true" : "false"},${text}`);
+  }
+  // Keep regular batches before two outliers: one short record and one cell beyond 16-bit lengths.
+  lines.push("13000,short", `13001,left,right,,false,${"🌲".repeat(33_000)}`, "13002,last,right,,true,end");
+  const bytes = new TextEncoder().encode(lines.join("\n"));
+  const file = new File([bytes], "mixed.csv");
+  const proto = ["__proto__", "name", "name", "#40", "active", "text"];
+  expect(file.size).toBeGreaterThan(3 * 1024 * 1024);
+  try {
+    for (const options of [
+      { header: true, cast: true },
+      { header: false, cast: false },
+      { header: proto, cast: true },
+    ] as const) {
+      const rows = await client.parse(file, options);
+      expect(rows).toEqual(CSV.parse(bytes, options));
+      if (options.header === proto) {
+        expect(Object.hasOwn(rows[1], "__proto__")).toBe(true);
+        expect(rows[1]["__proto__"]).toBe(0);
+      }
+    }
+  } finally {
+    client.terminateWorker();
+  }
+});
+
+describe("client worker encode byte parity", () => {
+  async function expectWorkerBytes(
+    rows: readonly (readonly unknown[] | Record<string, unknown>)[],
+    header: string[]
+  ) {
+    const options = { header, cellDelimiter: ";", lineDelimiter: "\r\n" };
+    const blob = await encode(rows, { ...options, worker: true, workerUrl: WORKER_URL });
+    await expectBlobBytes(blob, CSV.encode(rows, options));
+  }
+
+  async function expectBlobBytes(blob: Blob, csv: string) {
+    const expected = new TextEncoder().encode(csv);
+    const actual = new Uint8Array(await blob.arrayBuffer());
+    expect(actual.length).toBe(expected.length);
+    expect(actual.findIndex((byte, index) => byte !== expected[index])).toBe(-1);
+  }
+
+  test("keeps array widths with a short explicit header and a late ragged row", async () => {
+    const rows: unknown[][] = Array.from({ length: 4300 }, (_, i) => [
+      [i, Infinity, -Infinity, NaN, -0][i % 5],
+      `row ${i}; "note"\n`,
+      i % 2 === 0,
+    ]);
+    rows[rows.length - 10] = ["short"];
+    rows[rows.length - 2] = ["longer", null, true, "extra"];
+
+    await expectWorkerBytes(rows, ["only one label"]);
+  });
+
+  test("keeps explicit object key order, duplicates, and mixed values across chunks", async () => {
+    const mixed = [1, false, null, undefined, ["one", "two"], { plain: true }, 5n];
+    const rows = Array.from({ length: 4300 }, (_, i) => ({
+      omitted: i,
+      ["__proto__"]: `proto-${i}`,
+      constructor: i % 2 === 0,
+      ["column.\"name\"\n"]: `value-${i}`,
+      mixed: mixed[i % mixed.length],
+    }));
+
+    await expectWorkerBytes(rows, [
+      "mixed",
+      "column.\"name\"\n",
+      "__proto__",
+      "constructor",
+      "mixed",
+      "missing",
+    ]);
+  });
+
+  test("clones the original object rows in strict worker mode", async () => {
+    const rows = Array.from({ length: 1800 }, (_, i) => ({
+      value: i,
+      callback: i === 20 ? () => i : i,
+    }));
+
+    for (const header of [["value", "callback"], ["value"]]) {
+      await expect(
+        encode(rows, { header, worker: true, workerUrl: WORKER_URL })
+      ).rejects.toMatchObject({ name: "DataCloneError" });
+    }
+  });
+
+  test("keeps surrogate pairs intact across UTF-8 chunk boundaries", async () => {
+    const rows = Array.from({ length: 4300 }, () => ["\udc00x\ud800"]);
+    const columns = { text: rows.map(row => row[0]!) };
+    const options = { lineDelimiter: "\udc00\ud800", cast: ["primitive" as const] };
+    const expected = CSV.encode(rows, options);
+    for (const worker of [false, true]) {
+      for (const input of [rows, columns, rows.values(), (async function* () { yield* rows; })()]) {
+        let bytes = 0;
+        const blob = await encode(input, {
+          ...options, worker, workerUrl: WORKER_URL,
+          onProgress(event) {
+            expect(event.encodedBytes).toBeGreaterThanOrEqual(bytes);
+            bytes = event.encodedBytes;
+          },
+        });
+        expect(bytes).toBe(blob.size);
+        await expectBlobBytes(blob, expected);
+      }
+    }
+  });
+
+  test("stops consuming a paused producer after its progress callback throws", async () => {
+    const error = new Error("progress failed");
+    let resume!: () => void;
+    const resumed = new Promise<void>(resolve => { resume = resolve; });
+    let closed!: () => void;
+    const finished = new Promise<void>(resolve => { closed = resolve; });
+    let pulledAfterPause = 0;
+    async function* produce() {
+      try {
+        for (let i = 0; i < 2000; i++) yield [i];
+        await resumed;
+        for (let i = 0; i < 100; i++) {
+          pulledAfterPause++;
+          yield [i];
+        }
+      } finally {
+        closed();
+      }
+    }
+    await expect(encode(produce(), {
+      worker: true,
+      workerUrl: WORKER_URL,
+      onProgress() { throw error; },
+    })).rejects.toBe(error);
+    resume();
+    await finished;
+    expect(pulledAfterPause).toBe(1);
+  });
+
+  test("rejects with the signal reason when aborted from worker progress", async () => {
+    const controller = new AbortController();
+    const reason = new Error("stop encoding");
+    const rows = Array.from({ length: 4300 }, (_, i) => ({ value: i }));
+
+    await expect(
+      encode(rows, {
+        worker: true,
+        workerUrl: WORKER_URL,
+        signal: controller.signal,
+        onProgress: () => controller.abort(reason),
+      })
+    ).rejects.toBe(reason);
+  });
+
+  test("keeps workers alive while an async producer pauses between batches", async () => {
+    const rows = Array.from({ length: 2030 }, (_, i) => ({ value: i }));
+    const completed: number[] = [];
+    let resume!: () => void;
+    const firstBatchComplete = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    async function* produce() {
+      yield* rows.slice(0, 2000);
+      await firstBatchComplete;
+      await Bun.sleep(0);
+      yield* rows.slice(2000);
+    }
+
+    const blob = await encode(produce(), {
+      header: true,
+      worker: true,
+      workerUrl: WORKER_URL,
+      idleTimeoutMs: 0,
+      onProgress: ({ completedRows }) => {
+        completed.push(completedRows);
+        resume();
+      },
+    });
+
+    expect(completed).toEqual([2000, rows.length]);
+    await expectBlobBytes(blob, CSV.encode(rows, { header: true }));
+  });
+
+  test("auto workers encode projected object cells with the same bytes as CSV.encode", async () => {
+    const url = new URL("../dist/client.mjs", import.meta.url);
+    const client: typeof import("../src/client") = await import(url.href);
+    const mixed = [NaN, -0, null, undefined, true, 7n, Symbol("cell"), { toString: () => 'a;"b' }];
+    const rows = Array.from({ length: 4300 }, (_, i) => ({
+      "#40": i < 2000 ? i + 0.5 : mixed[i % mixed.length],
+      ['a"\n\u2028']: i,
+      ["__proto__"]: `row ${i}`,
+      unused: () => i,
+    }));
+    const options = { header: ['a"\n\u2028', "#40", "__proto__", "missing", "#40", "toString"], cellDelimiter: ";" };
+    const expected = CSV.encode(rows, options);
+    try {
+      for (const input of [rows, rows.values(), (async function* () { yield* rows; })()]) {
+        await expectBlobBytes(await client.encode(input, options), expected);
+      }
+      await expect(client.encode(rows, { ...options, worker: true })).rejects.toMatchObject({ name: "DataCloneError" });
+    } finally {
+      client.terminateWorker();
+    }
+  });
+
+  test("auto workers preserve rectangular and ragged array widths independently of header labels", async () => {
+    const url = new URL("../dist/client.mjs", import.meta.url);
+    const client: typeof import("../src/client") = await import(url.href);
+    const rows: unknown[][] = Array.from({ length: 4300 }, (_, i) => [i, "value", i % 2 === 0]);
+    rows[4200] = [];
+    rows[4250] = [Symbol("extra"), "cells", { toString: () => "at" }, "end"];
+    try {
+      for (const header of [true, ["short"], []]) {
+        const options = { header, lineDelimiter: "\udc00\ud800" };
+        await expectBlobBytes(await client.encode(rows, options), CSV.encode(rows, options));
+      }
+    } finally {
+      client.terminateWorker();
+    }
+  });
+
+  test("auto workers preserve selected property reads and coercion order", async () => {
+    const url = new URL("../dist/client.mjs", import.meta.url);
+    const client: typeof import("../src/client") = await import(url.href);
+    const options = { header: ["a", "b"] };
+    const makeRows = (length: number) => Array.from({ length }, () => {
+      let reads = 0;
+      const row = {
+        a: { toString() { row.b = "changed"; return "first"; } },
+        b: "original",
+        get unused() { throw Error("unused getter"); },
+      };
+      Object.defineProperty(row, "b", {
+        get: () => String(++reads),
+        set(value: string) { Object.defineProperty(row, "b", { value }); },
+        configurable: true,
+      });
+      return new Proxy(row, { getOwnPropertyDescriptor() { throw Error("descriptor unavailable"); } });
+    });
+    try {
+      for (const count of [20, 4300]) {
+        await expectBlobBytes(await client.encode(makeRows(count), options), CSV.encode(makeRows(count), options));
+      }
+    } finally {
+      client.terminateWorker();
+    }
+  });
+
+  test("encodes named columns in the built client with its bundled worker", async () => {
+    const url = new URL("../dist/client.mjs", import.meta.url);
+    const client: typeof import("../src/client") = await import(url.href);
+    const rowCount = 4300;
+    const backing = Float64Array.from({ length: rowCount + 2 }, (_, i) => i - 0.5);
+    const numbers = backing.subarray(1, -1);
+    const before = backing.slice();
+    const shortStrings = ["\ud800", "\udc00", "🛰", "\u0000", "é"];
+    const mixed = [0, false, null, undefined, "astral 🛰"];
+    const columns = {
+      shortStrings: Array.from({ length: rowCount }, (_, i) => shortStrings[i % shortStrings.length]!),
+      longOutlier: Array.from({ length: rowCount }, (_, i) =>
+        i === 1200 ? "🛰".repeat(40_000) : shortStrings[i % shortStrings.length]!
+      ),
+      mixed: Array.from({ length: rowCount }, (_, i) => mixed[i % mixed.length]),
+      numericFirst: Array.from({ length: rowCount - 8 }, (_, i) =>
+        i === rowCount - 20 ? "late" : i
+      ),
+      short: ["early", "done"],
+      tail: [...Array<unknown>(rowCount - 1), "last"],
+      numbers,
+    };
+    const options = { header: Object.keys(columns).reverse(), lineDelimiter: "\r\n" };
+    const expected = CSV.encode(columns, options);
+
+    try {
+      const blob = await client.encode(columns, { ...options, worker: true });
+      await expectBlobBytes(blob, expected);
+      expect(numbers.byteLength).toBe(rowCount * Float64Array.BYTES_PER_ELEMENT);
+      expect(backing.byteLength).toBe(before.byteLength);
+      expect(backing.findIndex((value, i) => value !== before[i])).toBe(-1);
+    } finally {
+      client.terminateWorker();
+    }
   });
 });

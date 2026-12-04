@@ -1,10 +1,42 @@
 import { CSV } from "./index";
+import { getWASMSIMDScanner, WASM_CROSSOVER_BYTES } from "./wasm-simd";
 import {
   createColumnarEncodeSession,
   createEncodeSession,
   DEFAULT_SERIALIZE,
 } from "./encoder";
-import type { CSVOptions, ResolvedEncodeOptions } from "./types";
+import type { CSVColumnData, CSVOptions, ResolvedEncodeOptions } from "./types";
+
+export interface PackedStrings {
+  text: string;
+  lengths: Uint8Array | Uint32Array;
+}
+
+/** Row-major UTF-16 lengths. 0xffff consumes the next non-string value. */
+export interface PackedRows {
+  width: number;
+  lengths: Uint16Array;
+  text: string;
+  other: unknown[];
+}
+
+export interface DictionaryColumn {
+  dictionary: unknown[];
+  indices: Uint16Array;
+}
+
+export type ColumnPart = CSVColumnData | PackedStrings | DictionaryColumn;
+
+export type EncodeColumnSlice = Float64Array | readonly unknown[] | PackedStrings;
+
+export type EncodePayload =
+  | { type: "encode"; data: readonly unknown[]; keys?: readonly string[] }
+  | {
+      type: "encode-columnar";
+      columns: readonly EncodeColumnSlice[];
+      keys: readonly string[];
+      rowCount: number;
+    };
 
 export type ClientToWorkerMessage =
   | {
@@ -12,6 +44,7 @@ export type ClientToWorkerMessage =
       id: number;
       payload: string | ArrayBuffer | Blob;
       options: CSVOptions;
+      packColumns?: boolean;
       checkBoundary?: boolean;
       delimCode?: number;
     }
@@ -21,28 +54,19 @@ export type ClientToWorkerMessage =
       payload: string | ArrayBuffer | Blob;
       options: CSVOptions;
       batchSize: number;
+      rowWidth?: number;
+      compactRows?: boolean;
       checkBoundary?: boolean;
       delimCode?: number;
     }
-  | {
-      type: "encode";
+  | (EncodePayload & {
       id: number;
-      data: readonly unknown[];
-      options: CSVOptions;
-      keys?: readonly string[];
-      omitHeader?: boolean;
-      prefixNewline?: boolean;
-    }
-  | {
-      type: "encode-columnar";
-      id: number;
-      columns: readonly (Float64Array | readonly unknown[])[];
-      keys: readonly string[];
-      rowCount: number;
       options: CSVOptions;
       omitHeader?: boolean;
       prefixNewline?: boolean;
-    }
+      blobResult?: boolean;
+      boundary?: { prefix: string; suffix: string };
+    })
   | {
       type: "cancel";
       id: number;
@@ -57,8 +81,9 @@ export type WorkerToClientMessage =
   | {
       type: "encode-result";
       id: number;
-      buffer: ArrayBuffer;
+      blob: Blob;
     }
+  | { type: "encode-result"; id: number; buffer: ArrayBuffer }
   | {
       type: "slice-unsafe";
       id: number;
@@ -66,7 +91,7 @@ export type WorkerToClientMessage =
   | {
       type: "stream-batch";
       id: number;
-      rows: unknown[];
+      rows: unknown[] | PackedRows;
       startIndex: number;
     }
   | {
@@ -114,7 +139,14 @@ function yieldTurn(): Promise<void> {
  * landed inside a multiline quoted value). Fast-paths quote-free slices via indexOf(34).
  */
 function checkSliceBoundarySafe(bytes: Uint8Array, delimCode: number): boolean {
-  if (bytes.indexOf(34) === -1) return true;
+  if (bytes.indexOf(34) < 0) return true;
+  const lastQuote = bytes.lastIndexOf(34);
+  // After ordinary field text a quote can only close a field or be literal.
+  // With no further quotes the following physical newline ends a record.
+  const prev = bytes[lastQuote - 1];
+  if (prev !== undefined && prev !== delimCode && prev !== 34 && prev !== 10 && prev !== 13) {
+    return true;
+  }
 
   const len = bytes.length;
   // 0 = CELL_START, 1 = IN_CELL, 2 = IN_QUOTE, 3 = AFTER_QUOTE
@@ -231,12 +263,90 @@ function postError(id: number, err: unknown): void {
   });
 }
 
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function utf8HasBOM(bytes: Uint8Array): boolean {
+  for (let i = bytes.indexOf(0xef); i !== -1; i = bytes.indexOf(0xef, i + 1)) {
+    if (bytes[i + 1] === 0xbb && bytes[i + 2] === 0xbf) return true;
+  }
+  return false;
+}
+
+function chooseParseInput(data: string | Uint8Array): string | Uint8Array {
+  if (typeof data === "string" || data.length < 64 * 1024) return data;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  for (let offset = 0; offset + 4 <= data.length; offset += 4) {
+    if ((view.getUint32(offset) & 0x80808080) === 0) continue;
+    try {
+      const text = utf8Decoder.decode(data);
+      // The byte parser strips a BOM at the start of a field as well as at the start of the file.
+      if (!text.includes("\uFEFF")) return text;
+    } catch {
+      // Keep byte-parser replacement behavior for invalid UTF-8.
+    }
+    break;
+  }
+  return data;
+}
+
+function dictionaryColumn(values: unknown[]): DictionaryColumn | undefined {
+  // A repeated sample amortizes a dictionary over the rest of this slice.
+  if (values.length < 512 || new Set(values.slice(0, 512)).size > 448) return;
+  const seen = new Map<unknown, number>();
+  const indices = new Uint16Array(values.length);
+  const limit = Math.min(65536, values.length / 2);
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    // Map considers -0 and +0 equal, whereas a Number cast preserves the sign.
+    if (Object.is(value, -0)) return;
+    let index = seen.get(value);
+    if (index === undefined) {
+      index = seen.size;
+      if (index >= limit) return;
+      seen.set(value, index);
+    }
+    indices[i] = index;
+  }
+  return { dictionary: Array.from(seen.keys()), indices };
+}
+
+function packColumn(values: CSVColumnData, transfer: Transferable[]): ColumnPart {
+  if (values instanceof Float64Array) {
+    transfer.push(values.buffer as ArrayBuffer);
+    return values;
+  }
+  if (values.length === 0) return values;
+  const repeated = dictionaryColumn(values);
+  if (repeated) {
+    transfer.push(repeated.indices.buffer as ArrayBuffer);
+    return repeated;
+  }
+  let lengths: Uint8Array | Uint32Array = new Uint8Array(values.length);
+  let characters = 0;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    if (typeof value !== "string") return values;
+    characters += value.length;
+    // Keep a single transport string comfortably below engine allocation limits.
+    if (characters > 16 * 1024 * 1024) return values;
+    if (value.length > 255 && lengths instanceof Uint8Array) {
+      const wide = new Uint32Array(values.length);
+      wide.set(lengths);
+      lengths = wide;
+    }
+    lengths[i] = value.length;
+  }
+  transfer.push(lengths.buffer);
+  return { text: values.join(""), lengths };
+}
+
 async function handleParse(
   id: number,
   payload: string | ArrayBuffer | Blob,
   options: CSVOptions,
   checkBoundary?: boolean,
-  delimCode?: number
+  delimCode?: number,
+  packColumns?: boolean
 ): Promise<void> {
   try {
     const data = await resolvePayload(payload);
@@ -252,9 +362,19 @@ async function handleParse(
       }
     }
 
-    const rows = CSV.parse(data, options);
+    const rows = CSV.parse(packColumns ? chooseParseInput(data) : data, options);
     if (cancelledIds.has(id)) {
       cancelledIds.delete(id);
+      return;
+    }
+
+    if (packColumns && options.layout === "columns") {
+      const transfer: Transferable[] = [];
+      const columns = rows as unknown as CSVColumnData[] | Record<string, CSVColumnData>;
+      const result = Array.isArray(columns)
+        ? columns.map(column => packColumn(column, transfer))
+        : Object.fromEntries(Object.entries(columns).map(([key, column]) => [key, packColumn(column, transfer)]));
+      workerScope.postMessage({ type: "parse-result", id, rows: result }, transfer);
       return;
     }
 
@@ -270,13 +390,42 @@ async function handleParse(
   }
 }
 
+/** Compact one rectangular batch. A non-string cell occupies one slot in other. */
+function packRows(rows: unknown[]): PackedRows | undefined {
+  const sample = rows[0];
+  if (!Array.isArray(sample) || sample.length === 0 || sample.length * rows.length > 64000) return;
+  const width = sample.length;
+  const lengths = new Uint16Array(width * rows.length);
+  let text = "";
+  const other: unknown[] = [];
+  let characters = 0;
+  let index = 0;
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== width) return;
+    for (let c = 0; c < width; c++) {
+      const cell = row[c];
+      if (typeof cell === "string") {
+        if (cell.length >= 65535 || (characters += cell.length) > 1024 * 1024) return;
+        lengths[index++] = cell.length;
+        text += cell;
+      } else {
+        other.push(cell);
+        lengths[index++] = 65535;
+      }
+    }
+  }
+  return { width, lengths, text, other };
+}
+
 async function handleStream(
   id: number,
   payload: string | ArrayBuffer | Blob,
   options: CSVOptions,
   batchSize: number,
   checkBoundary?: boolean,
-  delimCode?: number
+  delimCode?: number,
+  rowWidth?: number,
+  compactRows?: boolean
 ): Promise<void> {
   const size = batchSize > 0 ? batchSize : 2000;
   let batch: unknown[] = [];
@@ -298,7 +447,21 @@ async function handleStream(
       }
     }
 
-    for (const row of CSV.stream(data, options)) {
+    const source = delimCode === undefined ? data : chooseParseInput(data);
+    // Use the whole-byte engine for its size-dependent BOM semantics when the
+    // streaming scanner would decode differently.
+    const byteFallback = source instanceof Uint8Array &&
+      (source.length < WASM_CROSSOVER_BYTES || getWASMSIMDScanner() === null ||
+        (delimCode === undefined && utf8HasBOM(source)));
+    const postBatch = () => {
+      const compact = compactRows && delimCode !== undefined ? packRows(batch) : undefined;
+      workerScope.postMessage({ type: "stream-batch", id, rows: compact ?? batch, startIndex },
+        compact ? [compact.lengths.buffer] : []);
+    };
+    const rows = byteFallback
+      ? CSV.parse(source, { ...options, layout: "rows" })
+      : CSV.stream(source, options);
+    for (const row of rows) {
       if (cancelledIds.has(id)) {
         cancelledIds.delete(id);
         return;
@@ -307,16 +470,12 @@ async function handleStream(
       if (batch.length === 0) {
         startIndex = rowIndex;
       }
+      if (rowWidth !== undefined && Array.isArray(row) && row.length > rowWidth) row.length = rowWidth;
       batch.push(row);
       rowIndex++;
 
       if (batch.length >= size) {
-        workerScope.postMessage({
-          type: "stream-batch",
-          id,
-          rows: batch,
-          startIndex,
-        });
+        postBatch();
         batch = [];
         batchesSent++;
 
@@ -336,12 +495,7 @@ async function handleStream(
     }
 
     if (batch.length > 0) {
-      workerScope.postMessage({
-        type: "stream-batch",
-        id,
-        rows: batch,
-        startIndex,
-      });
+      postBatch();
     }
 
     workerScope.postMessage({
@@ -354,87 +508,48 @@ async function handleStream(
   }
 }
 
-const utf8Encoder = new TextEncoder();
-
-function handleEncode(
-  id: number,
-  data: readonly unknown[],
-  options: CSVOptions,
-  keys?: readonly string[],
-  omitHeader?: boolean,
-  prefixNewline?: boolean
-): void {
-  try {
-    if (cancelledIds.has(id)) {
-      cancelledIds.delete(id);
-      return;
-    }
-    const nl = (options.lineDelimiter ?? options.line) || "\r\n";
-    const resolved: ResolvedEncodeOptions = {
-      header: options.header != null ? options.header : false,
-      cast: options.cast != null ? options.cast : true,
-      lineDelimiter: nl,
-      cellDelimiter: (options.cellDelimiter ?? options.delimiter) || ",",
-    };
-    const session = createEncodeSession(data, resolved, DEFAULT_SERIALIZE, keys);
-    let csv = session.encodeRange(0, data.length, !omitHeader);
-    if (prefixNewline) {
-      csv = nl + csv;
-    }
-    if (cancelledIds.has(id)) {
-      cancelledIds.delete(id);
-      return;
-    }
-    const bytes = utf8Encoder.encode(csv);
-    const buffer = bytes.buffer;
-    workerScope.postMessage({ type: "encode-result", id, buffer }, [buffer]);
-  } catch (err) {
-    cancelledIds.delete(id);
-    postError(id, err);
+function unpackEncodeColumn(column: EncodeColumnSlice): Float64Array | readonly unknown[] {
+  if (column instanceof Float64Array || Array.isArray(column)) return column;
+  const { text, lengths } = column as PackedStrings;
+  const values = new Array<string>(lengths.length);
+  let offset = 0;
+  for (let i = 0; i < lengths.length; i++) {
+    const end = offset + lengths[i]!;
+    values[i] = text.slice(offset, end);
+    offset = end;
   }
+  return values;
 }
 
-function handleEncodeColumnar(
-  id: number,
-  columns: readonly (Float64Array | readonly unknown[])[],
-  keys: readonly string[],
-  rowCount: number,
-  options: CSVOptions,
-  omitHeader?: boolean,
-  prefixNewline?: boolean
-): void {
+const utf8Encoder = new TextEncoder();
+
+function handleEncode(msg: Extract<ClientToWorkerMessage, EncodePayload>): void {
+  const { id, options } = msg;
   try {
-    if (cancelledIds.has(id)) {
-      cancelledIds.delete(id);
-      return;
-    }
-    const nl = (options.lineDelimiter ?? options.line) || "\r\n";
+    if (cancelledIds.delete(id)) return;
     const resolved: ResolvedEncodeOptions = {
-      header: options.header != null ? options.header : false,
-      cast: options.cast != null ? options.cast : true,
-      lineDelimiter: nl,
+      header: options.header ?? false,
+      cast: options.cast ?? true,
+      lineDelimiter: (options.lineDelimiter ?? options.line) || "\r\n",
       cellDelimiter: (options.cellDelimiter ?? options.delimiter) || ",",
     };
-    const session = createColumnarEncodeSession(
-      columns,
-      keys,
-      rowCount,
-      resolved,
-      DEFAULT_SERIALIZE
-    );
-    let csv = session.encodeRange(0, rowCount, !omitHeader);
-    if (prefixNewline) {
-      csv = nl + csv;
+    const session = msg.type === "encode"
+      ? createEncodeSession(msg.data, resolved, DEFAULT_SERIALIZE, msg.keys)
+      : createColumnarEncodeSession(
+          msg.columns.map(unpackEncodeColumn), msg.keys, msg.rowCount, resolved, DEFAULT_SERIALIZE
+        );
+    const text = session.encodeRange(0, session.totalRows, !msg.omitHeader);
+    const csv = msg.boundary
+      ? msg.boundary.prefix + text + msg.boundary.suffix
+      : msg.prefixNewline ? resolved.lineDelimiter + text : text;
+    if (msg.blobResult) {
+      // Composing Blob handles on the page avoids holding and copying all UTF-8 buffers there.
+      workerScope.postMessage({ type: "encode-result", id, blob: new Blob([csv]) });
+    } else {
+      const buffer = utf8Encoder.encode(csv).buffer;
+      workerScope.postMessage({ type: "encode-result", id, buffer }, [buffer]);
     }
-    if (cancelledIds.has(id)) {
-      cancelledIds.delete(id);
-      return;
-    }
-    const bytes = utf8Encoder.encode(csv);
-    const buffer = bytes.buffer;
-    workerScope.postMessage({ type: "encode-result", id, buffer }, [buffer]);
   } catch (err) {
-    cancelledIds.delete(id);
     postError(id, err);
   }
 }
@@ -449,25 +564,12 @@ workerScope.onmessage = (event: MessageEvent<ClientToWorkerMessage>) => {
   }
 
   if (msg.type === "parse") {
-    void handleParse(msg.id, msg.payload, msg.options, msg.checkBoundary, msg.delimCode);
+    void handleParse(msg.id, msg.payload, msg.options, msg.checkBoundary, msg.delimCode, msg.packColumns);
     return;
   }
 
-  if (msg.type === "encode") {
-    handleEncode(msg.id, msg.data, msg.options, msg.keys, msg.omitHeader, msg.prefixNewline);
-    return;
-  }
-
-  if (msg.type === "encode-columnar") {
-    handleEncodeColumnar(
-      msg.id,
-      msg.columns,
-      msg.keys,
-      msg.rowCount,
-      msg.options,
-      msg.omitHeader,
-      msg.prefixNewline
-    );
+  if (msg.type === "encode" || msg.type === "encode-columnar") {
+    handleEncode(msg);
     return;
   }
 
@@ -478,7 +580,9 @@ workerScope.onmessage = (event: MessageEvent<ClientToWorkerMessage>) => {
       msg.options,
       msg.batchSize,
       msg.checkBoundary,
-      msg.delimCode
+      msg.delimCode,
+      msg.rowWidth,
+      msg.compactRows
     );
   }
 };
