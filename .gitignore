@@ -1,4 +1,5 @@
-.DS_store
-datasets
+.DS_Store
 node_modules
+dist
+scripts/datasets
 stats.txt

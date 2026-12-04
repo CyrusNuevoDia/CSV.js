@@ -1,13 +1,43 @@
 {
-  "name": "comma-separated-values",
-  "version": "4.0.0",
-  "description": "Simple, blazing-fast CSV parsing/encoding in JavaScript. Full RFC 4180 compliance.",
-  "main": "csv.js",
+  "name": "supacsv",
+  "version": "0.0.0",
+  "description": "The simplest, fastest RFC 4180 CSV/TSV parser and encoder",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.mts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./client": {
+      "import": {
+        "types": "./dist/client.d.mts",
+        "default": "./dist/client.mjs"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
   "scripts": {
-    "repl": "node -e \"let {CSV,data,reload} = require('./repl')\" -i",
-    "build": "buble csv.src.js > csv.js",
-    "test": "mocha test.js",
-    "bench": "node benchmark.js"
+    "build": "tsdown",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "bench": "bun run build && bun run scripts/run-bench.ts",
+    "gen:wasm": "bun run scripts/gen-wasm.ts",
+    "changeset": "changeset",
+    "version-packages": "changeset version",
+    "release": "bun run build && changeset publish"
   },
   "repository": {
     "type": "git",
@@ -21,7 +51,10 @@
     "tsv",
     "tsv parse",
     "tsv encode",
-    "tsv rfc"
+    "tsv rfc",
+    "wasm",
+    "simd",
+    "typescript"
   ],
   "author": "Kash Nouroozi <hi@knrz.co> (http://knrz.co/)",
   "license": "MIT",
@@ -30,12 +63,20 @@
   },
   "homepage": "https://github.com/knrz/CSV.js",
   "devDependencies": {
-    "babyparse": "^0.4.6",
-    "benchmark": "~2.1.0",
-    "buble": "^0.8.4",
-    "d3-dsv": "^0.3.2",
-    "deep-equal": "~1.0.1",
-    "mocha": "~2.4.5",
-    "require-reload": "^0.2.2"
+    "@changesets/changelog-github": "^2.0.0",
+    "@changesets/cli": "^3.1.0",
+    "@std/csv": "npm:@jsr/std__csv@^1.0.6",
+    "@types/bun": "latest",
+    "@types/d3-dsv": "^3.0.7",
+    "@types/papaparse": "^5.3.15",
+    "csv": "^6.6.4",
+    "csv-parser": "^3.2.1",
+    "d3-dsv": "^3.0.1",
+    "fast-csv": "^5.0.8",
+    "mitata": "^1.0.34",
+    "neat-csv": "^7.0.0",
+    "papaparse": "^5.5.2",
+    "tsdown": "^0.23.7",
+    "typescript": "^5.8.2"
   }
 }
