@@ -6,10 +6,9 @@ import {
   detectLineDelimiterBytes,
 } from "./detect";
 import { DEFAULT_SERIALIZE, encodeData, isColumnarInput } from "./encoder";
-import { parseBytes } from "./parser-bytes";
+import { parseBytes, skipRowsBytes, skipRowsString } from "./parser-bytes";
 import { streamCSV } from "./parser-stream";
 import { parseString } from "./parser-string";
-import { skipRowsBytes, skipRowsString } from "./skip";
 import type {
   CSVAsyncStreamInput,
   CSVCastOption,
@@ -74,7 +73,7 @@ export class CSV {
       let lineDelimiter: string;
       let cellDelimiter: string;
       const skip =
-        options.skip !== undefined && options.skip > 0 ? Math.floor(options.skip) : 0;
+        (!rawLine || !rawCell) && options.skip !== undefined && options.skip > 0 ? Math.floor(options.skip) : 0;
 
       if (typeof data === "string") {
         let sampleStr = data;
@@ -329,19 +328,13 @@ export class CSV {
     optionsOrCallback?: CSVOptions | ((record: T, index: number) => void),
     callback?: (record: T, index: number) => void
   ): IterableIterator<T> | AsyncIterableIterator<T> | void | Promise<void> {
-    if (typeof optionsOrCallback === "function") {
-      return streamCSV(
-        source,
-        {},
-        CSV.prototype.deserialize,
-        optionsOrCallback as (row: unknown, index: number) => void
-      ) as IterableIterator<T> | AsyncIterableIterator<T> | void | Promise<void>;
-    }
+    const options = typeof optionsOrCallback === "function" ? {} : optionsOrCallback ?? {};
+    const onRow = typeof optionsOrCallback === "function" ? optionsOrCallback : callback;
     return streamCSV(
       source,
-      optionsOrCallback ?? {},
+      options,
       CSV.prototype.deserialize,
-      callback as ((row: unknown, index: number) => void) | undefined
+      onRow as ((row: unknown, index: number) => void) | undefined
     ) as IterableIterator<T> | AsyncIterableIterator<T> | void | Promise<void>;
   }
 

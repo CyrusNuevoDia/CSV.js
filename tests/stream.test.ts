@@ -398,6 +398,162 @@ describe("CSV.stream sync and async compliance", () => {
     );
   });
 
+  test("limit stops custom casting inside the current chunk and preserves user errors", () => {
+    const invalid = new Error("invalid value");
+    const cast = [(value: string) => {
+      if (value === "bad") throw invalid;
+      return value;
+    }];
+    for (const chunk of ["ok\nbad\n", enc.encode("ok\nbad\n")]) {
+      const options = { cast, lineDelimiter: "\n", cellDelimiter: "," };
+      expect([...CSV.stream([chunk], { ...options, limit: 1 })]).toEqual([["ok"]]);
+      expect(() => [...CSV.stream([chunk], { ...options, limit: 2 })]).toThrow(invalid);
+      expect(() => CSV.stream([chunk], { ...options, limit: 1 }, () => {
+        throw invalid;
+      })).toThrow(invalid);
+    }
+  });
+
+  test("a large input chunk yields buffered async rows in order and closes on return", async () => {
+    let closed = 0;
+    async function* source() {
+      try {
+        yield "a\nb\nc\n" + "x\n".repeat(150000) + "bad\n";
+        throw new Error("unexpected second pull");
+      } finally {
+        closed++;
+      }
+    }
+    const rows = CSV.stream(source(), {
+      lineDelimiter: "\n", cellDelimiter: ",",
+      cast: [(value: string) => {
+        if (value === "bad") throw new Error("parsed past buffered rows");
+        return value;
+      }],
+    });
+    const [a, b] = await Promise.all([rows.next(), rows.next()]);
+    expect([a.value, b.value]).toEqual([["a"], ["b"]]);
+    const [c, end, after] = await Promise.all([rows.next(), rows.return!(), rows.next()]);
+    expect(c).toEqual({ done: false, value: ["c"] });
+    expect([end.done, after.done, closed]).toEqual([true, true, 1]);
+  });
+
+  test("async iteration awaits thenable rows already buffered from the same chunk", async () => {
+    const rows = CSV.stream(chunkStringAsync("then\na\nb\nc\n", 64), {
+      header: true, cellDelimiter: ",", lineDelimiter: "\n",
+      cast: [(value: string) => (resolve: (s: string) => void, reject: (e: Error) => void) => {
+        if (value === "c") reject(new Error("rejected row"));
+        else resolve(value);
+      }],
+    });
+    expect((await rows.next()).value).toBe("a");
+    expect((await rows.next()).value).toBe("b");
+    await expect(rows.next()).rejects.toThrow("rejected row");
+    expect((await rows.next()).done).toBe(true);
+  });
+
+  test("a fragmented multiline field survives reused byte buffers and split text", () => {
+    const note = 'café,🚀"quoted"\r\n'.repeat(4500) + "end";
+    const text = '1,"' + note.replaceAll('"', '""') + '"\r\n2,done';
+    const bytes = enc.encode(text);
+    function* reusedBuffers() {
+      const buffer = Buffer.alloc(2039);
+      for (const chunk of chunkBytesSync(bytes, buffer.length)) {
+        buffer.set(chunk);
+        yield buffer.subarray(0, chunk.length);
+      }
+    }
+    const options = { cellDelimiter: ",", lineDelimiter: "\r\n", cast: false };
+    for (const source of [reusedBuffers(), chunkStringSync(text, 2039)]) {
+      expect([...CSV.stream(source, options)]).toEqual([["1", note], ["2", "done"]]);
+    }
+  });
+
+  test("array rows keep their own width and later cells retain their observed type", () => {
+    const prefix = '1,true,"x,y"\n'.repeat(1100);
+    const text = prefix + 'false,2\n"3",text,42,extra\n0,"false",end';
+    for (const cast of [false, true]) {
+      const rows = [...CSV.stream(chunkBytesSync(enc.encode(text), 4093), {
+        cast, lineDelimiter: "\n", cellDelimiter: ",",
+      })];
+      expect(rows.length).toBe(1103);
+      expect(rows[0]).not.toBe(rows[1]);
+      expect(rows[0]).toEqual(cast ? [1, true, "x,y"] : ["1", "true", "x,y"]);
+      expect(rows.slice(-3)).toEqual(cast
+        ? [[false, 2], ["3", "text", 42, "extra"], [0, "false", "end"]]
+        : [["false", "2"], ["3", "text", "42", "extra"], ["0", "false", "end"]]);
+    }
+  });
+
+  test("iterator result completion is read once per upstream pull", async () => {
+    function source() {
+      let pulls = 0;
+      return {
+        [Symbol.iterator]() { return this; },
+        next() {
+          if (++pulls > 2) return { done: true as const, value: "" };
+          let read = false;
+          return {
+            get done() {
+              if (read) throw new Error("read done twice");
+              read = true;
+              return false as const;
+            },
+            value: pulls + "\n",
+          };
+        },
+      };
+    }
+    const options = { lineDelimiter: "\n", cellDelimiter: "," };
+    expect([...CSV.stream(source(), options)]).toEqual([[1], [2]]);
+    const sync = source();
+    const rows: unknown[] = [];
+    await CSV.stream({ [Symbol.asyncIterator]: () => ({
+      next: async () => sync.next(),
+    }) }, options, row => rows.push(row));
+    expect(rows).toEqual([[1], [2]]);
+  });
+
+  test("bulk byte skip preserves quoted lines, split CRLF, and an outer callback's tape", () => {
+    const options = { lineDelimiter: "\r\n", cellDelimiter: ",", cast: false };
+    const row = '"discard\r\nthis",x\r\n';
+    const prefix = row.repeat(900);
+    const bytes = enc.encode(prefix + "keep,1\r\nkeep,2");
+    const source = [bytes.subarray(0, prefix.length - 1), bytes.subarray(prefix.length - 1)];
+    expect([...CSV.stream(source, { ...options, skip: 900 })]).toEqual([["keep", "1"], ["keep", "2"]]);
+    const outer = "left,right\r\n".repeat(1024);
+    const rows: unknown[] = [];
+    CSV.stream([enc.encode(outer)], options, (record, index) => {
+      if (index === 20) {
+        expect(CSV.parse(bytes, { ...options, skip: 1000 })).toEqual([]);
+        expect(CSV.parse(bytes, { ...options, limit: 2 })).toEqual([
+          ["discard\r\nthis", "x"], ["discard\r\nthis", "x"],
+        ]);
+      }
+      rows.push(record);
+    });
+    expect(rows).toEqual(Array.from({ length: 1024 }, () => ["left", "right"]));
+  });
+
+  test("a short detection prefix followed by a large chunk preserves every projected row", () => {
+    const values = Array.from({ length: 4200 }, (_, i) => ({
+      id: i, note: i % 17 === 0 ? 'first\r\n"second"' : "left,right",
+    }));
+    const text = "\uFEFFid,unused,note\r\n" + values.map(({ id, note }) =>
+      `${id},café,"${note.replaceAll('"', '""')}"`).join("\r\n");
+    const options = { header: true as const, cast: true, columns: ["id", "note"] };
+    const bytes = enc.encode(text);
+    for (const chunks of [
+      [text.slice(0, 2), text.slice(2)],
+      [bytes.subarray(0, 1), bytes.subarray(1)],
+    ]) {
+      expect([...CSV.stream(chunks, options)]).toEqual(values);
+      const rows: unknown[] = [];
+      CSV.stream(chunks, options, (row, index) => { rows[index] = row; });
+      expect(rows).toEqual(values);
+    }
+  });
+
   test("built ESM and CJS bundles expose CSV.stream and stream", async () => {
     const esm = await import(path.join(distDir, "index.mjs"));
     expect(typeof esm.stream).toBe("function");

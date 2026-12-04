@@ -13,7 +13,7 @@ export type WASMUnquotedRawChunkReader = (
   totalLen: number,
   tapeU32: Uint32Array,
   eventCount: number,
-  cursor: Int32Array,
+  cursor: number[] | Int32Array,
   out: unknown[] | null,
   callback: ((row: unknown, index: number) => void) | undefined
 ) => void;
@@ -28,7 +28,7 @@ export type WASMUnquotedCastRowReader = (
   parseNum: (bytes: Uint8Array, start: number, end: number) => number | undefined,
   parseBool: (bytes: Uint8Array, start: number, end: number) => boolean | undefined,
   castLead: Uint8Array
-) => Record<string, unknown> | null;
+) => Record<string, unknown> | unknown[] | null;
 
 export type StringUnquotedRawRowReader = (
   text: string,
@@ -54,7 +54,7 @@ export type WASMColumnarChunkReader = (
   totalLen: number,
   tapeU32: Uint32Array,
   eventCount: number,
-  cursor: Int32Array,
+  cursor: number[] | Int32Array,
   arrCols: (unknown[] | null)[],
   f64Cols: (Float64Array | null)[],
   parseNum: (bytes: Uint8Array, start: number, end: number) => number | undefined,
@@ -74,7 +74,7 @@ export type WASMQuotedCastChunkReader = (
   totalLen: number,
   tapeU32: Uint32Array,
   eventCount: number,
-  cursor: Int32Array,
+  cursor: number[] | Int32Array,
   out: unknown[] | null,
   callback: ((row: unknown, index: number) => void) | undefined,
   parseNum: (bytes: Uint8Array, start: number, end: number) => number | undefined,
@@ -110,7 +110,7 @@ function hasProtoHeader(headers: readonly string[]): boolean {
 const CACHE_LIMIT = 64;
 const rowBuilderCache = new Map<string, ObjectRowBuilder>();
 const wasmRawChunkCache = new Map<string, WASMUnquotedRawChunkReader>();
-const wasmQuotedRawChunkCache = new Map<string, WASMUnquotedRawChunkReader>();
+const wasmQuotedRawChunkCache = new Map<string | number, WASMUnquotedRawChunkReader>();
 const wasmQuotedCastChunkCache = new Map<string, CompiledWASMRowChunkReader>();
 const wasmProjRowChunkCache = new Map<string, CompiledWASMRowChunkReader>();
 const wasmCastRowCache = new Map<string, WASMUnquotedCastRowReader>();
@@ -118,7 +118,7 @@ const strRawRowCache = new Map<string, StringUnquotedRawRowReader>();
 const strCastRowCache = new Map<string, StringUnquotedCastRowReader>();
 const wasmColChunkCache = new Map<string, CompiledWASMColumnarReader>();
 
-function cachePut<T>(map: Map<string, T>, key: string, val: T): void {
+function cachePut<K, T>(map: Map<K, T>, key: K, val: T): void {
   if (map.size >= CACHE_LIMIT) {
     map.clear();
   }
@@ -136,6 +136,12 @@ function kindsCacheKey(headers: readonly string[], colKinds: Int32Array): string
     k += i < colKinds.length ? colKinds[i]! : 0;
   }
   return k;
+}
+
+function rowCastCacheKey(shape: readonly string[] | number, colKinds: Int32Array): string {
+  return typeof shape === "number"
+    ? `array:${shape}:${colKinds.subarray(0, shape).join(",")}`
+    : `object:${kindsCacheKey(shape, colKinds)}`;
 }
 
 /**
@@ -271,15 +277,15 @@ export function createWASMUnquotedRawChunkReader(
  * and raw bytes/chunkStr into a monomorphic row object (zero scratch array).
  */
 export function createWASMUnquotedCastRowReader(
-  headers: readonly string[],
+  shape: readonly string[] | number,
   colKinds: Int32Array
 ): WASMUnquotedCastRowReader | null {
-  const len = headers.length;
-  if (len === 0 || len > 128 || hasProtoHeader(headers) || !canUseJIT()) {
+  const len = typeof shape === "number" ? shape : shape.length;
+  if (len === 0 || len > 128 || (typeof shape !== "number" && hasProtoHeader(shape)) || !canUseJIT()) {
     return null;
   }
 
-  const key = kindsCacheKey(headers, colKinds);
+  const key = rowCastCacheKey(shape, colKinds);
   const cached = wasmCastRowCache.get(key);
   if (cached !== undefined) return cached;
 
@@ -317,9 +323,9 @@ export function createWASMUnquotedCastRowReader(
         `if(${a}===${e})${v}="";else{const f=b[cs+${a}];const ld=f<128?cl[f]:0;if(ld===0){if(s===null)return null;${v}=s.slice(${a},${e});}else if(ld===1){${v}=pn(b,cs+${a},cs+${e});if(${v}===undefined){if(s===null)return null;${v}=s.slice(${a},${e});}}else{${v}=pb(b,cs+${a},cs+${e});if(${v}===undefined){if(s===null)return null;${v}=s.slice(${a},${e});}}}`
       );
     }
-    props[i] = `${JSON.stringify(headers[i]!)}:${v}`;
+    props[i] = v;
   }
-  lines.push(`return {${props.join(",")}};`);
+  lines.push(`return ${rowLiteral(shape, props)};`);
 
   try {
     const fn = new Function(
@@ -659,7 +665,7 @@ export function createWASMColumnarChunkReader(
   }
 }
 
-function emitSimpleQuotedRowScan(lines: string[], colCount: number): void {
+function emitAdjacentQuotedRowScan(lines: string[], colCount: number): void {
   lines.push("while(k<=lim){let rk=k,rp=p0;");
   for (let i = 0; i < colCount; i++) {
     const isLast = i === colCount - 1;
@@ -678,6 +684,26 @@ function emitSimpleQuotedRowScan(lines: string[], colCount: number): void {
   }
 }
 
+function emitSimpleQuotedRowScan(lines: string[], colCount: number): void {
+  lines.push("while(k<=lim){let rk=k,rp=p0;");
+  for (let i = 0; i < colCount; i++) {
+    const isLast = i === colCount - 1;
+    lines.push(`let e${i}=t[rk],ek${i}=e${i}&3,s${i}=rp,d${i}=0,q${i}=0;`);
+    // Leave one tape event for every remaining column and one after the closing quote.
+    lines.push(`if(ek${i}===3){if((e${i}>>>2)!==rp)break;let close=rk+1;`);
+    lines.push(`while(close<lim+${i}&&(t[close]&3)!==3)close++;if(close>=lim+${i})break;`);
+    lines.push(`const qEnd=t[close]>>>2;const ed=t[close+1];ek${i}=ed&3;if((ed>>>2)!==qEnd+1)break;`);
+    lines.push(isLast ? `if(ek${i}===0||ek${i}===3)break;` : `if(ek${i}!==0)break;`);
+    lines.push(`s${i}=rp+1;d${i}=qEnd;q${i}=1;rp=qEnd+2;rk=close+2;}`);
+    lines.push("else{");
+    lines.push(isLast ? `if(ek${i}===0||ek${i}===3)break;` : `if(ek${i}!==0)break;`);
+    lines.push(`d${i}=e${i}>>>2;rp=d${i}+1;rk++;}`);
+  }
+  if (colCount === 1) {
+    lines.push("if(q0===0&&d0===s0)break;");
+  }
+}
+
 function emitSimpleQuotedRowAdvance(lines: string[], colCount: number): void {
   const lastIdx = colCount - 1;
   lines.push(
@@ -687,19 +713,25 @@ function emitSimpleQuotedRowAdvance(lines: string[], colCount: number): void {
   lines.push("}");
 }
 
+function rowLiteral(shape: readonly string[] | number, values: string[]): string {
+  if (typeof shape === "number") return `[${values.join(",")}]`;
+  const props = values.map((value, i) => `${JSON.stringify(shape[i]!)}:${value}`);
+  return `{${props.join(",")}}`;
+}
+
 /**
  * Simple-quote-aware whole-chunk JIT reader for raw ASCII row objects.
  * Handles both unquoted and simple "..." cells inline with pre-sized indexed output writes.
  */
 export function createWASMQuotedRawChunkReader(
-  headers: readonly string[]
+  shape: readonly string[] | number
 ): WASMUnquotedRawChunkReader | null {
-  const len = headers.length;
-  if (len === 0 || len > 128 || hasProtoHeader(headers) || !canUseJIT()) {
+  const len = typeof shape === "number" ? shape : shape.length;
+  if (len === 0 || len > 128 || (typeof shape !== "number" && hasProtoHeader(shape)) || !canUseJIT()) {
     return null;
   }
 
-  const key = headerCacheKey(headers);
+  const key = typeof shape === "number" ? shape : headerCacheKey(shape);
   const cached = wasmQuotedRawChunkCache.get(key);
   if (cached !== undefined) return cached;
 
@@ -712,10 +744,10 @@ export function createWASMQuotedRawChunkReader(
 
   const props = new Array<string>(len);
   for (let i = 0; i < len; i++) {
-    props[i] = `${JSON.stringify(headers[i]!)}:s${i}===d${i}?"":s.slice(s${i},d${i})`;
+    props[i] = `s.slice(s${i},d${i})`;
   }
-  lines.push(`const obj={${props.join(",")}};`);
-  lines.push("if(out!==null)out[oi++]=obj;else cb(obj,ri++);");
+  lines.push(`const row=${rowLiteral(shape, props)};`);
+  lines.push("if(out!==null)out[oi++]=row;else cb(row,ri++);");
 
   emitSimpleQuotedRowAdvance(lines, len);
 
@@ -747,15 +779,16 @@ export function createWASMQuotedRawChunkReader(
  * Keeps quoted CSVs (e.g. diamonds.csv) on a single unrolled fast path with pre-sized output writes.
  */
 export function createWASMQuotedCastChunkReader(
-  headers: readonly string[],
-  colKinds: Int32Array
+  shape: readonly string[] | number,
+  colKinds: Int32Array,
+  materialized: boolean
 ): CompiledWASMRowChunkReader | null {
-  const len = headers.length;
-  if (len === 0 || len > 128 || hasProtoHeader(headers) || !canUseJIT()) {
+  const len = typeof shape === "number" ? shape : shape.length;
+  if (len === 0 || len > 128 || (typeof shape !== "number" && hasProtoHeader(shape)) || !canUseJIT()) {
     return null;
   }
 
-  const key = kindsCacheKey(headers, colKinds);
+  const key = (materialized ? "collect:" : "emit:") + rowCastCacheKey(shape, colKinds);
   const cached = wasmQuotedCastChunkCache.get(key);
   if (cached !== undefined) return cached;
 
@@ -764,7 +797,8 @@ export function createWASMQuotedCastChunkReader(
   lines.push(`const lim=ec-${len};`);
   lines.push(`let oi=out!==null?out.length:0;if(out!==null){const maxR=((ec-k)/${len})|0;if(maxR>0)out.length=oi+maxR;}`);
 
-  emitSimpleQuotedRowScan(lines, len);
+  if (materialized) emitAdjacentQuotedRowScan(lines, len);
+  else emitSimpleQuotedRowScan(lines, len);
 
   const props = new Array<string>(len);
   for (let i = 0; i < len; i++) {
@@ -784,11 +818,11 @@ export function createWASMQuotedCastChunkReader(
         `if(s${i}===d${i})${v}="";else if(q${i}===1)${v}=s.slice(s${i},d${i});else{const ch=b[cs+s${i}];const ld=ch<128?cl[ch]:0;if(ld===0)${v}=s.slice(s${i},d${i});else if(ld===1){${v}=pn(b,cs+s${i},cs+d${i});if(${v}===undefined)${v}=s.slice(s${i},d${i});}else{${v}=pb(b,cs+s${i},cs+d${i});if(${v}===undefined)${v}=s.slice(s${i},d${i});}}`
       );
     }
-    props[i] = `${JSON.stringify(headers[i]!)}:${v}`;
+    props[i] = v;
   }
 
-  lines.push(`const obj={${props.join(",")}};`);
-  lines.push("if(out!==null)out[oi++]=obj;else cb(obj,ri++);");
+  lines.push(`const row=${rowLiteral(shape, props)};`);
+  lines.push("if(out!==null)out[oi++]=row;else cb(row,ri++);");
 
   emitSimpleQuotedRowAdvance(lines, len);
 

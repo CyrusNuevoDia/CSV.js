@@ -801,6 +801,45 @@ function parseUnquotedLFCastHeaders(
   return out ?? undefined;
 }
 
+// Native delimiter searches amortize their call cost on long fields.
+function parseLongUnquotedCastArrays(
+  text: string,
+  startPos: number,
+  delimCode: number,
+  initialWidth: number,
+  out: unknown[] | null,
+  rowIndex: number,
+  callback?: (row: unknown, index: number) => void
+): unknown[] | undefined {
+  const len = text.length;
+  let colCount = initialWidth;
+  const delimiter = String.fromCharCode(delimCode);
+  let pos = startPos;
+  let separator = text.indexOf(delimiter, pos);
+  while (pos < len) {
+    if (text.charCodeAt(pos) === 10) {
+      pos++;
+      continue;
+    }
+    const lf = text.indexOf("\n", pos);
+    const end = lf < 0 ? len : lf;
+    const row = new Array<CSVCell>(colCount);
+    let col = 0;
+    while (separator >= 0 && separator < end) {
+      row[col++] = pos === separator ? "" : castUnquotedNonEmpty(text, pos, separator);
+      pos = separator + 1;
+      separator = text.indexOf(delimiter, pos);
+    }
+    row[col++] = pos === end ? "" : castUnquotedNonEmpty(text, pos, end);
+    if (col < colCount) row.length = col;
+    colCount = col;
+    if (out !== null) out.push(row);
+    else callback!(row, rowIndex++);
+    pos = end + 1;
+  }
+  return out ?? undefined;
+}
+
 function parseUnquotedLFCastArrays(
   text: string,
   startPos: number,
@@ -873,6 +912,9 @@ function parseUnquotedLFCastArrays(
 
   if (pos < len && colKinds !== null) {
     const kLen = colKinds.length;
+    if ((delimCode === 44 || delimCode === 9) && pos - startPos >= sampleCount * kLen * 10) {
+      return parseLongUnquotedCastArrays(text, pos, delimCode, colCount, out, rowIndex, callback);
+    }
     let allNum = kLen > 0;
     for (let k = 0; k < kLen; k++) {
       if (colKinds[k] !== COL_NUM) {
@@ -1208,6 +1250,13 @@ function parseUnquotedLFCastArrays(
   return out ?? undefined;
 }
 
+// Cache each spelling independently. A missing or distant CR or LF is
+// otherwise searched for again from every row in the chunk.
+function nextSeparatorOffset(text: string, separator: string, pos: number): number {
+  const offset = text.indexOf(separator, pos);
+  return offset === -1 ? text.length : offset;
+}
+
 function parseUnquotedCR(
   text: string,
   startPos: number,
@@ -1232,23 +1281,14 @@ function parseUnquotedCR(
   let castReaderCompiled = false;
   let colCount = initialColCount;
   let pos = startPos;
+  let lfIdx = -1;
+  let crIdx = -1;
 
   while (pos < len) {
-    const lfIdx = text.indexOf("\n", pos);
-    const crIdx = text.indexOf("\r", pos);
-    let lineEnd: number;
-    let nextPos: number;
-
-    if (crIdx === -1 && lfIdx === -1) {
-      lineEnd = len;
-      nextPos = len;
-    } else if (crIdx !== -1 && (lfIdx === -1 || crIdx < lfIdx)) {
-      lineEnd = crIdx;
-      nextPos = crIdx + 1 < len && text.charCodeAt(crIdx + 1) === 10 ? crIdx + 2 : crIdx + 1;
-    } else {
-      lineEnd = lfIdx;
-      nextPos = lfIdx + 1;
-    }
+    if (lfIdx < pos) lfIdx = nextSeparatorOffset(text, "\n", pos);
+    if (crIdx < pos) crIdx = nextSeparatorOffset(text, "\r", pos);
+    const lineEnd = Math.min(crIdx, lfIdx);
+    const nextPos = Math.min(len, lineEnd + (lfIdx === crIdx + 1 ? 2 : 1));
 
     if (lineEnd === pos) {
       pos = nextPos;
@@ -1940,6 +1980,38 @@ function parseGeneralFastLF(
   return out ?? undefined;
 }
 
+// Most quoted records fit on one physical line and contain no escaped quotes.
+// Leave the position with the caller so it can retry more complex records.
+function readRawQuotedLine(
+  text: string,
+  delim: string,
+  pos: number,
+  lineEnd: number,
+  values: unknown[],
+  headerLen: number
+): boolean {
+  for (let col = 0; col < headerLen; col++) {
+    let start = pos;
+    let end: number;
+    if (text.charCodeAt(start) === QUOTE_CODE) {
+      start++;
+      end = text.indexOf(QUOTE_CHAR, start);
+      if (end < 0 || end >= lineEnd) return false;
+      pos = end + 1;
+      if (pos < lineEnd && text.charCodeAt(pos) !== delim.charCodeAt(0)) return false;
+    } else {
+      end = text.indexOf(delim, start);
+      if (end < 0 || end >= lineEnd) end = lineEnd;
+      pos = end;
+    }
+    values[col] = text.slice(start, end);
+    if (pos === lineEnd) return col + 1 === headerLen;
+    pos++;
+  }
+  // An extra column may open a quoted field that crosses this physical line.
+  return false;
+}
+
 function parseGeneralFastCR(
   text: string,
   delim: string,
@@ -1981,6 +2053,10 @@ function parseGeneralFastCR(
   let pos = 0;
   let rowIndex = 0;
   let nextQuote = text.indexOf(QUOTE_CHAR, 0);
+  let trySimpleQuotes = !castBool && compiledCasts === null &&
+    delim0 !== QUOTE_CODE && delim0 !== 10 && delim0 !== 13;
+  let lfIdx = -1;
+  let crIdx = -1;
 
   while (pos < len) {
     const ch0 = text.charCodeAt(pos);
@@ -1997,20 +2073,10 @@ function parseGeneralFastCR(
       nextQuote = text.indexOf(QUOTE_CHAR, pos);
     }
 
-    let lfIdx = text.indexOf("\n", pos);
-    let crIdx = text.indexOf("\r", pos);
-    let lineEnd: number;
-    let nextLinePos: number;
-    if (crIdx === -1 && lfIdx === -1) {
-      lineEnd = len;
-      nextLinePos = len;
-    } else if (crIdx !== -1 && (lfIdx === -1 || crIdx < lfIdx)) {
-      lineEnd = crIdx;
-      nextLinePos = crIdx + 1 < len && text.charCodeAt(crIdx + 1) === 10 ? crIdx + 2 : crIdx + 1;
-    } else {
-      lineEnd = lfIdx;
-      nextLinePos = lfIdx + 1;
-    }
+    if (lfIdx < pos) lfIdx = nextSeparatorOffset(text, "\n", pos);
+    if (crIdx < pos) crIdx = nextSeparatorOffset(text, "\r", pos);
+    let lineEnd = Math.min(crIdx, lfIdx);
+    let nextLinePos = Math.min(len, lineEnd + (lfIdx === crIdx + 1 ? 2 : 1));
 
     // Whole-row unquoted JIT fast path for quote-free CRLF/CR/LF rows
     if (
@@ -2050,6 +2116,18 @@ function parseGeneralFastCR(
           }
         }
       }
+    }
+
+    if (trySimpleQuotes && headerLen > 1 && rowBuilder !== null && nextQuote !== -1 && nextQuote < lineEnd) {
+      if (readRawQuotedLine(text, delim, pos, lineEnd, scratchValues!, headerLen)) {
+        const obj = rowBuilder(scratchValues!);
+        if (out !== null) out.push(obj);
+        else callback!(obj, rowIndex++);
+        pos = nextLinePos;
+        continue;
+      }
+      // Multiline and escaped records need the general parser for this chunk.
+      trySimpleQuotes = false;
     }
 
     const useScratch = rowBuilder !== null && !needHeader;
@@ -2140,18 +2218,10 @@ function parseGeneralFastCR(
         }
 
         if (!hitEOL && !hitEOF && pos > lineEnd) {
-          lfIdx = text.indexOf("\n", pos);
-          crIdx = text.indexOf("\r", pos);
-          if (crIdx === -1 && lfIdx === -1) {
-            lineEnd = len;
-            nextLinePos = len;
-          } else if (crIdx !== -1 && (lfIdx === -1 || crIdx < lfIdx)) {
-            lineEnd = crIdx;
-            nextLinePos = crIdx + 1 < len && text.charCodeAt(crIdx + 1) === 10 ? crIdx + 2 : crIdx + 1;
-          } else {
-            lineEnd = lfIdx;
-            nextLinePos = lfIdx + 1;
-          }
+          if (lfIdx < pos) lfIdx = nextSeparatorOffset(text, "\n", pos);
+          if (crIdx < pos) crIdx = nextSeparatorOffset(text, "\r", pos);
+          lineEnd = Math.min(crIdx, lfIdx);
+          nextLinePos = Math.min(len, lineEnd + (lfIdx === crIdx + 1 ? 2 : 1));
         }
 
         if (!needHeader && compiledCasts !== null && col < compiledCasts.length) {
@@ -2637,8 +2707,11 @@ function parseStringAnalytics(
 
   let pos = 0;
   let rowIndex = 0;
-  const hasCR = standardNewline && text.indexOf("\r", 0) !== -1;
+  let cr = standardNewline ? nextSeparatorOffset(text, "\r", 0) : len;
+  let lf = len;
+  if (cr < len) lf = nextSeparatorOffset(text, "\n", 0);
   let nextQuote = text.indexOf(QUOTE_CHAR, 0);
+  let nextDelimiter = -1;
 
   while (pos < len) {
     if (standardNewline) {
@@ -2660,28 +2733,18 @@ function parseStringAnalytics(
       nextQuote = text.indexOf(QUOTE_CHAR, pos);
     }
 
+    let lineEnd = -1;
+    let nextPos = -1;
     // Fast path for quote-free standard-newline single-char-delimiter rows
     if (standardNewline && delimLen === 1 && !needHeader) {
-      let lineEnd: number;
-      let nextPos: number;
-      if (!hasCR) {
-        const nlIdx = text.indexOf("\n", pos);
-        lineEnd = nlIdx === -1 ? len : nlIdx;
-        nextPos = nlIdx === -1 ? len : nlIdx + 1;
+      if (cr === len) {
+        lineEnd = nextSeparatorOffset(text, "\n", pos);
       } else {
-        const lfIdx = text.indexOf("\n", pos);
-        const crIdx = text.indexOf("\r", pos);
-        if (crIdx === -1 && lfIdx === -1) {
-          lineEnd = len;
-          nextPos = len;
-        } else if (crIdx !== -1 && (lfIdx === -1 || crIdx < lfIdx)) {
-          lineEnd = crIdx;
-          nextPos = crIdx + 1 < len && text.charCodeAt(crIdx + 1) === 10 ? crIdx + 2 : crIdx + 1;
-        } else {
-          lineEnd = lfIdx;
-          nextPos = lfIdx + 1;
-        }
+        if (cr < pos) cr = nextSeparatorOffset(text, "\r", pos);
+        if (lf < pos) lf = nextSeparatorOffset(text, "\n", pos);
+        lineEnd = Math.min(cr, lf);
       }
+      nextPos = lineEnd + (text.charCodeAt(lineEnd) === 13 && text.charCodeAt(lineEnd + 1) === 10 ? 2 : 1);
 
       if (nextQuote === -1 || nextQuote >= lineEnd) {
         const vals = scratchValues ?? [];
@@ -2749,6 +2812,8 @@ function parseStringAnalytics(
         continue;
       }
     }
+
+    if (delim0 === QUOTE_CODE || delim0 === 10 || delim0 === 13) lineEnd = -1;
 
     // General quoted/header/custom-delimiter row path
     const useScratch = (rowBuilder !== null || columnar !== null) && !needHeader && scratchValues !== null;
@@ -2839,33 +2904,45 @@ function parseStringAnalytics(
         const cellStart = pos;
         let cellEnd = len;
 
-        while (pos < len) {
-          const ch = text.charCodeAt(pos);
-          if (ch === delim0 && (delimLen === 1 || text.startsWith(delim, pos))) {
-            cellEnd = pos;
-            pos += delimLen;
-            break;
-          }
-          if (standardNewline) {
-            if (ch === 10) {
-              cellEnd = pos;
-              pos += 1;
-              hitEOL = true;
-              break;
-            }
-            if (ch === 13) {
-              cellEnd = pos;
-              pos += pos + 1 < len && text.charCodeAt(pos + 1) === 10 ? 2 : 1;
-              hitEOL = true;
-              break;
-            }
-          } else if (ch === nl0 && text.startsWith(lineDelimiter, pos)) {
-            cellEnd = pos;
-            pos += nlLen;
+        if (pos <= lineEnd) {
+          if (nextDelimiter < pos) nextDelimiter = nextSeparatorOffset(text, delim, pos);
+          if (nextDelimiter < lineEnd) {
+            cellEnd = nextDelimiter;
+            pos = nextDelimiter + 1;
+          } else {
+            cellEnd = lineEnd;
+            pos = nextPos;
             hitEOL = true;
-            break;
           }
-          pos++;
+        } else {
+          while (pos < len) {
+            const ch = text.charCodeAt(pos);
+            if (ch === delim0 && (delimLen === 1 || text.startsWith(delim, pos))) {
+              cellEnd = pos;
+              pos += delimLen;
+              break;
+            }
+            if (standardNewline) {
+              if (ch === 10) {
+                cellEnd = pos;
+                pos += 1;
+                hitEOL = true;
+                break;
+              }
+              if (ch === 13) {
+                cellEnd = pos;
+                pos += pos + 1 < len && text.charCodeAt(pos + 1) === 10 ? 2 : 1;
+                hitEOL = true;
+                break;
+              }
+            } else if (ch === nl0 && text.startsWith(lineDelimiter, pos)) {
+              cellEnd = pos;
+              pos += nlLen;
+              hitEOL = true;
+              break;
+            }
+            pos++;
+          }
         }
 
         if (pos >= len && !hitEOL && cellEnd === len) {
@@ -2900,6 +2977,18 @@ function parseStringAnalytics(
       col++;
 
       if (hitEOL || hitEOF) break;
+
+      if (keepMask !== null && col > maxKeep && pos <= lineEnd &&
+          columnar === null && compiledCasts === null) {
+        // Past the last requested field, a closed or literal final quote
+        // proves that the next physical break also ends this record.
+        const lastQuote = text.lastIndexOf(QUOTE_CHAR, lineEnd - 1);
+        const prev = text.charCodeAt(lastQuote - 1);
+        if (lastQuote < pos || (lastQuote > pos && prev !== delim0 && prev !== QUOTE_CODE && prev !== 10 && prev !== 13)) {
+          pos = nextPos;
+          break;
+        }
+      }
 
       if (pos === len) {
         let trailing: unknown = "";
