@@ -1,268 +1,111 @@
-CSV.js
-======
+# supacsv
 
-Simple, blazing-fast CSV parsing/encoding in JavaScript. Full [RFC 4180](http://tools.ietf.org/html/rfc4180) compliance.
+**`supacsv` is the fastest CSV/TSV parser in JavaScript — up to 25× faster than the rest, crossing 1 GB/s on Bun and holding 60fps in Chrome with zero dependencies.**
 
-Compatible with browsers (>IE8), AMD, and NodeJS.
+Zero dependencies, RFC 4180 CSV/TSV parsing, sync and async streaming, encoding, and inline WebAssembly SIMD128 acceleration for `Uint8Array` and `Buffer` inputs. Runs on Node, Bun, Deno, browsers, and edge runtimes.
 
+## Benchmarks
 
-Installation
-------------
+![CSV parsing: speed vs. peak RSS delta on Bun 1.4.5](assets/speed-vs-ram-bun.svg)
 
-**MASTER is currently under development. As such, `csv.src.js` and `csv.js` are both unusable. Make sure you download `csv.min.js`.**
+See [BENCHMARKS.md](BENCHMARKS.md) for geometric-mean summaries, Node `v26.14.0` and Headless Chrome `158` charts, full tables from `3.8 KB` to `10M` rows (`1.65 GB`), and reproduction commands.
 
-Download `csv.min.js` and reference to it using your preferred method.
+## Installation
 
-If you use **Bower**, or **npm**, install the `comma-separated-values` package.
+```bash
+npm install supacsv
+# or
+bun add supacsv
+```
 
+## Quickstart
 
-Instantiation
--------------
+```ts
+import CSV, { parse, stream, encode, forEach } from "supacsv";
+// CommonJS: const CSV = require("supacsv");
 
-Create a CSV instance with `var csv = new CSV(data);`, where `data` is a plain-text CSV string. You can supply options with the format `var csv = new CSV(data, { option: value });`.
+// Parse strings, Uint8Array, or Buffer inputs (Uint8Array >= 8 KB auto-loads inline WASM)
+const rows = parse("year,age,people\r\n1850,20,1017281\r\n", { header: true });
+// -> [{ year: 1850, age: 20, people: 1017281 }]
 
+// Sync streaming over strings, Uint8Array, or sync Iterable chunks (zero Promises)
+for (const row of stream(csvText, { header: true })) {
+  if (row.age > 30) break;
+}
 
-Options
--------
+// Async streaming over ReadableStream, Bun.file().stream(), fetch().body, or fs.createReadStream
+for await (const row of stream(fileStream, { header: true })) {
+  console.log(row);
+}
 
-- **`cast`**: `true` to automatically cast numbers and booleans to their JavaScript equivalents. `false` otherwise. Supply your own `array` to override autocasting. Defaults to `true`.
-- **`lineDelimiter`**: The `string` that separates lines from one another. If parsing, defaults to autodetection. If encoding, defaults to `'\r\n'`.
-- **`cellDelimiter`**: A 1-character-long `string` that separates values from one another. If parsing, defaults to autodetection. If encoding, defaults to `','`.
-- **`header`**: `true` if the first row of the CSV contains header values, or supply your own `array`. Defaults to `false`.
-
-You can update an option's value any time after instantiation with `csv.set(option, value)`.
-
-
-Quickstart
-----------
-
-For those accustomed to JavaScript, the CSV.js API:
-
-```javascript
-// The instance will set itself up for parsing or encoding on instantiation,
-// which means that each instance can only either parse or encode.
-// The `options` object is optional
-var csv = new CSV(data, [options]);
-
-// If the data you've supplied is an array,
-// CSV#encode will return the encoded CSV.
-// It will otherwise fail silently.
-var encoded = csv.encode();
-
-// If the data you've suopplied is a string,
-// CSV#parse will return the parsed CSV.
-// It will otherwise fail silently.
-var parsed = csv.parse();
-
-// The CSV instance can return the record immediately after
-// it's been encoded or parsed to prevent storing the results
-// in a large array by calling CSV#forEach and passing in a function.
-csv.forEach(function(record) {
-  // do something with the record
+// Callback mode skips per-row Promise/iterator overhead on multi-GB files
+await stream(fileStream, { header: true, cast: false }, (row, index) => {
+  // process row in O(1) memory
 });
 
-// CSV includes some convenience class methods:
-CSV.parse(data, options); // identical to `new CSV(data, options).parse()`
-CSV.encode(data, options); // identical to `new CSV(data, options).encode()`
-CSV.forEach(data, options, callback); // identical to `new CSV(data, options).forEach(callback)`
+// Project specific columns or parse into unboxed TypedArray columns
+const subset = parse(csvBytes, { header: true, columns: ["id", "amount"] });
+const cols = parse(csvBytes, { header: true, layout: "columns" });
+// -> { id: Float64Array, amount: Float64Array, ... }
 
-// For overriding automatic casting, set `options.cast` to an array.
-// For `parsing`, valid array values are: 'Number', 'Boolean', and 'String'.
-CSV.parse(data, { cast: ['String', 'Number', 'Number', 'Boolean'] });
-// For `encoding`, valid array values are 'Array', 'Object', 'String', 'Null', and 'Primitive'.
-CSV.encode(data, { cast: ['Primitive', 'Primitive', 'String'] });
+// Encode arrays or objects
+const csvText = encode(rows, { header: true });
 ```
 
+### Browser Web Worker client (`supacsv/client`)
 
-Parsing
--------
+For browser file uploads (`File`, `Blob`, `Uint8Array`, or `string`), `supacsv/client` automatically parses files under `3 MB` inline on the main thread and offloads larger inputs to a warm singleton module Web Worker using zero-copy `ArrayBuffer` transfer:
 
-By default CSV.js will return an `array of arrays`.
+```ts
+import { parse, stream, terminateWorker } from "supacsv/client";
 
-```javascript
-var data = '\
-1850,20,0,1,1017281\r\n\
-1850,20,0,2,1003841\r\n\
-...
-';
-new CSV(data).parse()
-/*
-Returns:
-[
-  [1850, 20, 0, 1, 1017281],
-  [1850, 20, 0, 2, 1003841]
-  ...
-]
-*/
+const rows = await parse(file, { header: true }); // worker: "auto" (3 MB threshold)
+
+for await (const row of stream(file, { header: true, signal: controller.signal })) {
+  // streams 2,000-row batches without blocking 60fps UI frames
+}
 ```
 
+## API
 
-If the CSV's first row is a header, set `header` to `true`, and CSV.js will return an `array of objects`.
+```ts
+// Static & named helpers
+CSV.parse<T = any>(data: string | Uint8Array, options?: CSVOptions): T[] | Record<string, Float64Array | unknown[]>
+CSV.stream<T = any>(source: string | Uint8Array | Iterable<Uint8Array | string>, options?: CSVOptions): IterableIterator<T>
+CSV.stream<T = any>(source: ReadableStream<Uint8Array | string> | AsyncIterable<Uint8Array | string>, options?: CSVOptions): AsyncIterableIterator<T>
+CSV.stream<T = any>(source, optionsOrCallback, callback?): void | Promise<void>
+CSV.encode(data: readonly (readonly unknown[] | Record<string, unknown>)[], options?: CSVOptions): string
+CSV.forEach<T = any>(data: string | Uint8Array | unknown[], optionsOrCallback, callback?): CSV
 
-```javascript
-var data = '\
-year,age,status,sex,population\r\n\
-1850,20,0,1,1017281\r\n\
-1850,20,0,2,1003841\r\n\
-...
-';
-new CSV(data, { header: true }).parse();
-/*
-Returns:
-[
-  { year: 1850, age: 20, status: 0, sex: 1, population: 1017281 },
-  { year: 1850, age: 20, status: 0, sex: 2, population: 1003841 }
-  ...
-]
-*/
+// Browser client subpath ("supacsv/client")
+parse(input: File | Blob | Uint8Array | string, options?: ClientCSVOptions): Promise<...>
+stream(input: File | Blob | Uint8Array | string, options?: ClientCSVOptions, callback?): AsyncIterableIterator<...> | Promise<void>
+terminateWorker(): void
+
+// Instance API (v3.6.4 compatible)
+const csv = new CSV(data, options?);
+csv.isParser() / csv.isEncoder()
+csv.set(option, value)
+csv.parse(callback?) / csv.encode(callback?) / csv.forEach(callback)
 ```
 
+### Options
 
-You may also supply your own header values, if the text does not contain them, by setting `header` to an `array` of field values.
+- **`header`** (`boolean | string[]`, default `false`): Use the first row as object keys when parsing, or emit object keys as the header row when encoding. Pass `string[]` to supply explicit column names.
+- **`cast`** (`boolean | Array<CastName | Function>`, default `true`): Cast unquoted finite numbers and `true`/`false` booleans automatically while keeping quoted cells and `""` as strings. Pass a per-column array of cast names or functions to customize.
+- **`columns`** (`readonly string[]`): Project only the requested columns, skipping slicing, decoding, and casting for all other columns.
+- **`layout`** (`"rows" | "columns"`, default `"rows"`): Return `{ [column]: Float64Array | string[] | unknown[] }` with unboxed `Float64Array` storage for numeric columns and zero per-row objects.
+- **`lineDelimiter`** (alias `line`): Quote-aware autodetection when parsing; `"\r\n"` when encoding.
+- **`cellDelimiter`** (alias `delimiter`): Quote-aware autodetection (`","`, `";"`, `"\t"`, `"|"`, `"^"`) when parsing; `","` when encoding.
+- **`worker`** (`"auto" | boolean | number`, client subpath only, default `"auto"` / `3 MB`): Offload payloads at or above the byte threshold to a warm module Web Worker; pass `false` to force main-thread parsing or `true` to require a worker.
 
-```javascript
-var data = '\
-1850,20,0,1,1017281\r\n\
-1850,20,0,2,1003841\r\n\
-...
-';
-new CSV(data, {
-  header: ['year', 'age', 'status', 'sex', 'population']
-}).parse();
-/*
-Returns:
-[
-  { year: 1850, age: 20, status: 0, sex: 1, population: 1017281 },
-  { year: 1850, age: 20, status: 0, sex: 2, population: 1003841 }
-  ...
-]
-*/
+## Development
+
+```bash
+just check                  # typecheck, build dist/, and run tests
+just build                  # build ESM, CJS, ./client, and .d.ts
+just benchmark bun          # fetch datasets + run mitata & RAM probes on Bun
+just benchmark node         # fetch datasets + run mitata & RAM probes on Node
+just benchmark chrome       # fetch datasets + run Headless Chrome /client benchmark
+just benchmark all          # reproduce everything (Bun, Node, and Chrome)
 ```
-
-
-Encoding
---------
-
-CSV.js accepts an `array of arrays` or an `array of objects`.
-
-```javascript
-var data = [[1850, 20, 0, 1, 1017281], [1850, 20, 0, 2, 1003841]...];
-new CSV(data).encode();
-/*
-Returns:
-1850,20,0,1,1017281\r\n\
-1850,20,0,2,1003841\r\n\
-...
-*/
-```
-
-
-To add headers to an `array of arrays`, set `header` to an `array` of header field values.
-
-```javascript
-var data = [[1850, 20, 0, 1, 1017281], [1850, 20, 0, 2, 1003841]];
-new CSV(data, { header: ["year", "age", "status", "sex", "population"] }).encode();
-/*
-Returns:
-"year","age","status","sex","population"\r\n\
-1850,20,0,1,1017281\r\n\
-1850,20,0,2,1003841\r\n\
-*/
-```
-
-
-To add headers to an `array of objects`, just set `header` to `true`.
-
-```javascript
-var data = [
-  { year: 1850, age: 20, status: 0, sex: 1, population: 1017281 },
-  { year: 1850, age: 20, status: 0, sex: 2, population: 1003841 }
-];
-new CSV(data, { header: true }).encode();
-/*
-Returns:
-"year","age","status","sex","population"\r\n\
-1850,20,0,1,1017281\r\n\
-1850,20,0,2,1003841\r\n\
-*/
-```
-
-
-Streaming
----------
-
-If the dataset that you've provided is to be parsed, calling `CSV.prototype.forEach` and supplying a function will call your function and supply it with the parsed record immediately after it's been parsed.
-
-```javascript
-var data = '\
-1850,20,0,1,1017281\r\n\
-1850,20,0,2,1003841\r\n\
-...
-';
-new CSV(data).forEach(function(array) {
-  /*
-   * do something with the incoming array
-   * array example:
-   *   [1850, 20, 0, 1, 1017281]
-   */
-});
-```
-
-Likewise, if you've requested an `array of objects`, you can still call `CSV.prototype.forEach`:
-
-```javascript
-var data = '\
-year,age,status,sex,population\r\n\
-1850,20,0,1,1017281\r\n\
-1850,20,0,2,1003841\r\n\
-...
-';
-new CSV(data, { header: true }).forEach(function(object) {
-  /*
-   * do something with the incoming object
-   * object example:
-   *   { year: 1850, age: 20, status: 0, sex: 1, population: 1017281 }
-   */
-});
-```
-
-
-If you're dataset is to be encoded, `CSV.prototype.forEach` will call your function and supply the CSV-encoded line immediately after the line has been encoded:
-
-```javascript
-var data = [[1850, 20, 0, 1, 1017281], [1850, 20, 0, 2, 1003841]];
-new CSV(data).forEach(function(line) {
-  /*
-   * do something with the incoming line
-   * line example:
-   *   "1850,20,0,1,1017281\r\n\""
-   */
-});
-```
-
-Casting
--------
-
-```javascript
-// For overriding automatic casting, set `options.cast` to an array.
-// For `parsing`, valid array values are: 'Number', 'Boolean', and 'String'.
-CSV.parse(data, { cast: ['String', 'Number', 'Number', 'Boolean'] });
-// For `encoding`, valid array values are 'Array', 'Object', 'String', 'Null', and 'Primitive'.
-CSV.encode(data, { cast: ['Primitive', 'Primitive', 'String'] });
-```
-
-
-Convenience Methods
--------------------
-
-```javascript
-CSV.parse(data, options) // identical to `new CSV(data, options).parse()`
-CSV.encode(data, options) // identical to `new CSV(data, options).encode()`
-CSV.forEach(data, options, callback) // identical to `new CSV(data, options).forEach(callback)`
-```
-
-
-Special Thanks
---------------
-
-- [Benjamin Gruenbaum](https://github.com/benjamingr) for helping improve performance.
