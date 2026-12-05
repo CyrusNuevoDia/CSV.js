@@ -1,19 +1,24 @@
 /**
- * Generates the inline WebAssembly SIMD128 structural scanner module bytes and
- * writes `src/parse/wasm-simd-bytes.ts` (zero external WABT/Rust dependencies).
+ * Generates the inline WebAssembly SIMD128 structural scanner + columnar packer
+ * module bytes and writes `src/parse/wasm-simd-bytes.ts` (zero external WABT/Rust dependencies).
  *
- * Linear memory layout (shared 24 pages = 1.5 MiB):
+ * Linear memory layout (24 pages initial = 1.5 MiB, max 48 pages = 3.0 MiB):
  * - Byte 0 (i32): hasNonAscii (0 or non-zero bitmask if any byte >= 0x80)
  * - Byte 4 (i32): hasQuotes   (0 or non-zero bitmask if any '"' appeared)
+ * - Byte 8 (i32): packOutK    (next tape index after packChunk)
+ * - Byte 12 (i32): packOutP0  (next input byte offset after packChunk)
+ * - Byte 16 (i32): packOutRows (number of rows packed by packChunk)
  * - Byte 64..262207: input chunk buffer (256 KiB)
  * - Byte 262208..1310847: structural tape Uint32Array (up to 262,144 events + 64B tail padding)
- *   Each u32 event = (pos << 2) | kind:
- *     0 = delim, 1 = '\n', 2 = '\r', 3 = '"'
  * - Byte 1310848..1314943: one non-ASCII flag per 64-byte input block
  * - Byte 1314944..1315199: structural kind lookup indexed by byte
+ * - Byte 1315200..1315327: POW10 f64[16] lookup (1..1e15)
+ * - Byte 1315336..1317127: per-column packChunk metadata (up to 64 columns)
+ * - Byte 1317128..3145727: dynamic columnar scratch arena (~1.74 MiB, enabled after grow to 48 pages)
  *
- * Exported function:
+ * Exported functions:
  *   scan(len: i32, delim: i32) -> eventCount: i32
+ *   packChunk(k, p0, eventCount, chunkLen, inputColCount, outColCount, maxRows, boolBitOffset) -> rowsDone: i32
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -45,6 +50,22 @@ function sleb(n: number): number[] {
   return out;
 }
 
+function sleb64(n: bigint): number[] {
+  const out: number[] = [];
+  let more = true;
+  while (more) {
+    let b = Number(n & 0x7fn);
+    n >>= 7n;
+    if ((n === 0n && (b & 0x40) === 0) || (n === -1n && (b & 0x40) !== 0)) {
+      more = false;
+    } else {
+      b |= 0x80;
+    }
+    out.push(b);
+  }
+  return out;
+}
+
 function section(id: number, body: number[]): number[] {
   return [id, ...uleb(body.length), ...body];
 }
@@ -62,36 +83,67 @@ const OP_ELSE = 0x05;
 const OP_END = 0x0b;
 const OP_BR = 0x0c;
 const OP_BR_IF = 0x0d;
+const OP_CALL = 0x10;
 const OP_LOCAL_GET = 0x20;
 const OP_LOCAL_SET = 0x21;
 const OP_LOCAL_TEE = 0x22;
+const OP_I32_LOAD = 0x28;
+const OP_I64_LOAD = 0x29;
+const OP_F64_LOAD = 0x2b;
 const OP_I32_LOAD8_U = 0x2d;
 const OP_I32_STORE = 0x36;
+const OP_I64_STORE = 0x37;
+const OP_F64_STORE = 0x39;
 const OP_I32_STORE8 = 0x3a;
 const OP_I32_CONST = 0x41;
 const OP_I64_CONST = 0x42;
+const OP_F64_CONST = 0x44;
+const OP_I32_EQZ = 0x45;
 const OP_I32_EQ = 0x46;
 const OP_I32_NE = 0x47;
-const OP_I32_GE_U = 0x4e;
+const OP_I32_LT_S = 0x48;
+const OP_I32_LT_U = 0x49;
+const OP_I32_GT_S = 0x4a;
+const OP_I32_GT_U = 0x4b;
+const OP_I32_LE_S = 0x4c;
+const OP_I32_LE_U = 0x4d;
+const OP_I32_GE_S = 0x4e;
+const OP_I32_GE_U = 0x4f;
+const OP_I64_EQ = 0x51;
 const OP_I64_NE = 0x52;
+const OP_I64_GT_U = 0x56;
+const OP_I64_LE_U = 0x58;
+const OP_F64_NE = 0x62;
 const OP_I32_CTZ = 0x68;
 const OP_I32_ADD = 0x6a;
 const OP_I32_SUB = 0x6b;
+const OP_I32_MUL = 0x6c;
 const OP_I32_AND = 0x71;
 const OP_I32_OR = 0x72;
+const OP_I32_XOR = 0x73;
 const OP_I32_SHL = 0x74;
 const OP_I32_SHR_U = 0x76;
 const OP_I64_CTZ = 0x7a;
 const OP_I64_POPCNT = 0x7b;
+const OP_I64_ADD = 0x7c;
 const OP_I64_SUB = 0x7d;
+const OP_I64_MUL = 0x7e;
 const OP_I64_AND = 0x83;
 const OP_I64_OR = 0x84;
+const OP_I64_XOR = 0x85;
 const OP_I64_SHL = 0x86;
+const OP_I64_SHR_U = 0x88;
+const OP_F64_NEG = 0x9a;
+const OP_F64_MUL = 0xa2;
+const OP_F64_DIV = 0xa3;
 const OP_I32_WRAP_I64 = 0xa7;
 const OP_I64_EXTEND_I32_U = 0xad;
+const OP_F64_CONVERT_I32_U = 0xb8;
+const OP_F64_CONVERT_I64_S = 0xb9;
 
 const SIMD = 0xfd;
 const V128_LOAD = 0x00;
+const V128_STORE = 0x0b;
 const I8X16_SPLAT = 0x0f;
 const I8X16_EQ = 0x23;
 const V128_OR = 0x50;
@@ -99,6 +151,7 @@ const I8X16_BITMASK = 0x64;
 
 const TYPE_I32 = 0x7f;
 const TYPE_I64 = 0x7e;
+const TYPE_F64 = 0x7c;
 const TYPE_V128 = 0x7b;
 const VOID = 0x40;
 
@@ -107,40 +160,20 @@ export const TAPE_OFFSET = 262208;
 export const CHUNK_SIZE = 262144;
 export const NON_ASCII_MAP_OFFSET = TAPE_OFFSET + CHUNK_SIZE * 4 + 64;
 const KIND_OFFSET = NON_ASCII_MAP_OFFSET + (CHUNK_SIZE >>> 6);
+export const POW10_OFFSET = KIND_OFFSET + 256; // 1315200 (8B aligned)
+export const PACK_MAX_COLS = 256;
+export const COL_MAP_OFFSET = POW10_OFFSET + 192; // 1315392 (8B aligned, 23*8=184B POW10)
+export const COL_MODE_OFFSET = COL_MAP_OFFSET + PACK_MAX_COLS * 4;
+export const COL_DATA_PTR_OFFSET = COL_MODE_OFFSET + PACK_MAX_COLS * 4;
+export const COL_OFFS_PTR_OFFSET = COL_DATA_PTR_OFFSET + PACK_MAX_COLS * 4;
+export const COL_STR_END_OFFSET = COL_OFFS_PTR_OFFSET + PACK_MAX_COLS * 4;
+export const COL_STR_POS_OFFSET = COL_STR_END_OFFSET + PACK_MAX_COLS * 4;
+export const COL_STR_BASE_OFFSET = COL_STR_POS_OFFSET + PACK_MAX_COLS * 4;
+export const SCRATCH_OFFSET = COL_STR_BASE_OFFSET + PACK_MAX_COLS * 4; // 1317128 (8B aligned)
+export const INITIAL_PAGES = 24;
+export const MAX_PAGES = 48;
 
-export function buildWasmModule(): Uint8Array {
-  // Params:
-  //   0: len (i32)
-  //   1: delim (i32)
-  // Locals (i32):
-  //   2: i
-  //   3: outPtr
-  //   4: simdEnd64 / simdEnd16
-  //   5: m32
-  //   6: bit
-  //   7: pos
-  //   8: kind
-  //   9: scalarHasQuote
-  //  10: scalarNonAscii
-  //  11: b
-  // Locals (i64):
-  //  12: m64
-  // Locals (v128):
-  //  13: vQuote
-  //  14: vDelim
-  //  15: vLf
-  //  16: vCr
-  //  17: vAccOr
-  //  18: vQuoteAcc
-  //  19: c0
-  //  20: c1
-  //  21: c2
-  //  22: c3
-  //  23: q0
-  //  24: q1
-  //  25: q2
-  //  26: q3
-
+function buildScanFuncBody(): number[] {
   const code: number[] = [];
   const push = (...xs: number[]) => code.push(...xs);
   const i32Const = (n: number) => push(OP_I32_CONST, ...sleb(n));
@@ -149,8 +182,6 @@ export function buildWasmModule(): Uint8Array {
   const localSet = (idx: number) => push(OP_LOCAL_SET, ...uleb(idx));
   const localTee = (idx: number) => push(OP_LOCAL_TEE, ...uleb(idx));
 
-  // Only structural bytes reach the event loop. Ordinary delimiters already map
-  // to zero. Reset CR and LF before applying the caller's delimiter and quote precedence.
   for (const [byte, kind] of [[10, 1], [13, 2]] as const) {
     i32Const(byte);
     i32Const(kind);
@@ -167,7 +198,6 @@ export function buildWasmModule(): Uint8Array {
     push(OP_I32_LOAD8_U, 0x00, ...uleb(KIND_OFFSET));
   };
 
-  // Initialize splat vectors & pointers
   i32Const(34);
   push(SIMD, I8X16_SPLAT);
   localSet(13); // vQuote
@@ -192,34 +222,30 @@ export function buildWasmModule(): Uint8Array {
   i32Const(TAPE_OFFSET);
   localSet(3); // outPtr
 
-  // simdEnd64 = len & ~63
   localGet(0);
   i32Const(-64);
   push(OP_I32_AND);
   localSet(4);
 
-  // 4x16 (64-byte) unrolled SIMD loop: while (i < simdEnd64)
   push(OP_BLOCK, VOID);
   push(OP_LOOP, VOID);
   localGet(2);
   localGet(4);
   push(OP_I32_GE_U, OP_BR_IF, 1);
 
-  // Load 4x16 bytes using memarg offsets 64, 80, 96, 112
   localGet(2);
   push(SIMD, V128_LOAD, 0x00, ...uleb(INPUT_OFFSET));
-  localSet(19); // c0
+  localSet(19);
   localGet(2);
   push(SIMD, V128_LOAD, 0x00, ...uleb(INPUT_OFFSET + 16));
-  localSet(20); // c1
+  localSet(20);
   localGet(2);
   push(SIMD, V128_LOAD, 0x00, ...uleb(INPUT_OFFSET + 32));
-  localSet(21); // c2
+  localSet(21);
   localGet(2);
   push(SIMD, V128_LOAD, 0x00, ...uleb(INPUT_OFFSET + 48));
-  localSet(22); // c3
+  localSet(22);
 
-  // vAccOr |= (c0 | c1) | (c2 | c3); populate nonAsciiMap lazily at chunk end only when non-ASCII exists.
   localGet(19);
   localGet(20);
   push(SIMD, V128_OR);
@@ -231,7 +257,6 @@ export function buildWasmModule(): Uint8Array {
   push(SIMD, V128_OR);
   localSet(17);
 
-  // q0..q3 = c0..c3 == vQuote
   localGet(19);
   localGet(13);
   push(SIMD, I8X16_EQ);
@@ -249,7 +274,6 @@ export function buildWasmModule(): Uint8Array {
   push(SIMD, I8X16_EQ);
   localSet(26);
 
-  // vQuoteAcc |= (q0 | q1) | (q2 | q3)
   localGet(18);
   localGet(23);
   localGet(24);
@@ -261,7 +285,6 @@ export function buildWasmModule(): Uint8Array {
   push(SIMD, V128_OR);
   localSet(18);
 
-  // Pack 4x 16-bit structural bitmasks into m64
   const emitLaneMask = (cIdx: number, qIdx: number) => {
     localGet(qIdx);
     localGet(cIdx);
@@ -297,13 +320,11 @@ export function buildWasmModule(): Uint8Array {
     push(OP_I64_CTZ, OP_I32_WRAP_I64);
     localGet(2);
     push(OP_I32_ADD);
-    localTee(7); // pos = i + bit
+    localTee(7);
 
-    // b = load8_u(INPUT_OFFSET + pos)
     push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
     localSet(11);
 
-    // store((pos << 2) | kind)
     localGet(ptrLocal);
     localGet(7);
     i32Const(2);
@@ -312,7 +333,6 @@ export function buildWasmModule(): Uint8Array {
     push(OP_I32_OR);
     push(OP_I32_STORE, 0x02, ...uleb(byteOffset));
 
-    // m64 &= (m64 - 1)
     localGet(12);
     localGet(12);
     i64Const(1);
@@ -320,16 +340,14 @@ export function buildWasmModule(): Uint8Array {
     localSet(12);
   };
 
-  // Extract 8 events branchlessly per block (covering normal CSV/TSV 64B blocks
-  // without branch-predictor misses on variable loop exit), then drain any >8 tail.
-  localTee(12); // m64
+  localTee(12);
   i64Const(0);
   push(OP_I64_NE);
   push(OP_IF, VOID);
 
   localGet(12);
   push(OP_I64_POPCNT, OP_I32_WRAP_I64);
-  localSet(5); // cnt = popcnt(m64)
+  localSet(5);
 
   for (let u = 0; u < 8; u++) {
     emitTapeAt(3, u * 4);
@@ -342,7 +360,7 @@ export function buildWasmModule(): Uint8Array {
   localGet(3);
   i32Const(32);
   push(OP_I32_ADD);
-  localSet(6); // p = outPtr + 32
+  localSet(6);
   push(OP_LOOP, VOID);
   emitTapeAt(6, 0);
   localGet(6);
@@ -352,28 +370,25 @@ export function buildWasmModule(): Uint8Array {
   localGet(12);
   i64Const(0);
   push(OP_I64_NE, OP_BR_IF, 0);
-  push(OP_END); // end tail >8 loop
-  push(OP_END); // end if >8
+  push(OP_END);
+  push(OP_END);
 
-  // outPtr += cnt << 2
   localGet(3);
   localGet(5);
   i32Const(2);
   push(OP_I32_SHL, OP_I32_ADD);
   localSet(3);
 
-  push(OP_END); // end if m64 != 0
+  push(OP_END);
 
-  // i += 64
   localGet(2);
   i32Const(64);
   push(OP_I32_ADD);
   localSet(2);
   push(OP_BR, 0);
-  push(OP_END); // end 64B loop
-  push(OP_END); // end 64B block
+  push(OP_END);
+  push(OP_END);
 
-  // 16-byte SIMD loop for remaining <64 bytes: while (i < (len & ~15))
   localGet(0);
   i32Const(-16);
   push(OP_I32_AND);
@@ -393,7 +408,6 @@ export function buildWasmModule(): Uint8Array {
   push(SIMD, V128_OR);
   localSet(17);
 
-  // Track non-ASCII in tail <64B block
   localGet(19);
   push(SIMD, I8X16_BITMASK);
   localGet(10);
@@ -457,18 +471,17 @@ export function buildWasmModule(): Uint8Array {
   localTee(5);
   push(OP_BR_IF, 0);
 
-  push(OP_END); // end inner loop
-  push(OP_END); // end if m32 != 0
+  push(OP_END);
+  push(OP_END);
 
   localGet(2);
   i32Const(16);
   push(OP_I32_ADD);
   localSet(2);
   push(OP_BR, 0);
-  push(OP_END); // end 16B loop
-  push(OP_END); // end 16B block
+  push(OP_END);
+  push(OP_END);
 
-  // Scalar tail loop: while (i < len)
   push(OP_BLOCK, VOID);
   push(OP_LOOP, VOID);
   localGet(2);
@@ -477,22 +490,20 @@ export function buildWasmModule(): Uint8Array {
 
   localGet(2);
   push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
-  localTee(11); // b
+  localTee(11);
 
-  // scalarNonAscii |= (b & 0x80)
   i32Const(128);
   push(OP_I32_AND);
   localGet(10);
   push(OP_I32_OR);
   localSet(10);
 
-  // Check structural byte
   localGet(11);
   i32Const(34);
   push(OP_I32_EQ);
   push(OP_IF, VOID);
   i32Const(1);
-  localSet(9); // scalarHasQuote = 1
+  localSet(9);
   localGet(3);
   localGet(2);
   i32Const(2);
@@ -557,10 +568,9 @@ export function buildWasmModule(): Uint8Array {
   push(OP_I32_ADD);
   localSet(2);
   push(OP_BR, 0);
-  push(OP_END); // end tail loop
-  push(OP_END); // end tail block
+  push(OP_END);
+  push(OP_END);
 
-  // Store tail block non-ASCII flag if (len & 63) !== 0
   localGet(0);
   i32Const(63);
   push(OP_I32_AND);
@@ -574,18 +584,16 @@ export function buildWasmModule(): Uint8Array {
   push(OP_I32_STORE8, 0x00, ...uleb(NON_ASCII_MAP_OFFSET));
   push(OP_END);
 
-  // Store hasNonAscii at offset 0: bitmask(vAccOr) | scalarNonAscii
   localGet(17);
   push(SIMD, I8X16_BITMASK);
   localGet(10);
   push(OP_I32_OR);
-  localSet(5); // hasNonAscii
+  localSet(5);
 
   i32Const(0);
   localGet(5);
   push(OP_I32_STORE, 0x02, 0x00);
 
-  // Populate nonAsciiMap[0 .. (len >>> 6) - 1] only on chunks that actually contain non-ASCII bytes
   localGet(5);
   push(OP_IF, VOID);
   i32Const(0);
@@ -626,7 +634,6 @@ export function buildWasmModule(): Uint8Array {
   push(OP_END);
   push(OP_END);
 
-  // Store hasQuotes at offset 4: bitmask(vQuoteAcc) | scalarHasQuote
   i32Const(4);
   localGet(18);
   push(SIMD, I8X16_BITMASK);
@@ -634,18 +641,16 @@ export function buildWasmModule(): Uint8Array {
   push(OP_I32_OR);
   push(OP_I32_STORE, 0x02, 0x00);
 
-  // Return eventCount = (outPtr - TAPE_OFFSET) >>> 2
   localGet(3);
   i32Const(TAPE_OFFSET);
   push(OP_I32_SUB);
   i32Const(2);
   push(OP_I32_SHR_U);
 
-  push(OP_END); // end func
+  push(OP_END);
 
-  // Function body with local declarations
-  const funcBody = [
-    ...uleb(3), // 3 local groups
+  return [
+    ...uleb(3),
     ...uleb(10),
     TYPE_I32,
     ...uleb(1),
@@ -654,35 +659,2468 @@ export function buildWasmModule(): Uint8Array {
     TYPE_V128,
     ...code,
   ];
+}
 
-  // Assemble WASM binary
+function buildPackChunkFuncBody(): number[] {
+  // Params:
+  //   0: k
+  //   1: p0
+  //   2: eventCount
+  //   3: chunkLen
+  //   4: inputColCount
+  //   5: outColCount
+  //   6: maxRows
+  //   7: boolBitOffset
+  // Locals (i32):
+  //   8: rowsDone
+  //   9: rowK
+  //  10: rowP0
+  //  11: colIdx
+  //  12: lastCol
+  //  13: lastKind
+  //  14: ev
+  //  15: ek
+  //  16: pos
+  //  17: ev1
+  //  18: ev2
+  //  19: qEnd
+  //  20: ek2
+  //  21: fStart
+  //  22: fEnd
+  //  23: quoted
+  //  24: outC
+  //  25: mode
+  //  26: len
+  //  27: dst
+  //  28: newDst
+  //  29: srcPtr
+  //  30: rem
+  //  31: idx
+  //  32: neg
+  //  33: b
+  //  34: numStart
+  //  35: hasDot
+  //  36: fracDigits
+  //  37: d
+  //  38: bitIdx
+  //  39: bPtr
+  //  40: tmp
+  //  41: aborted
+  //  42: initPtr
+  //  43: initEnd
+  //  44: closeIdx
+  //  45: hasEscaped
+  //  46: srcEnd
+  //  47: hasExp
+  //  48: expNeg
+  //  49: expVal
+  //  50: overflow
+  //  51: netExp
+  //  52: expDigits
+  //  53: mask
+  //  54: qPos
+  // Locals (i64):
+  //  55: acc
+  //  56: swarW8
+  // Locals (f64):
+  //  57: fval
+  // Locals (v128):
+  //  58: vQuote
+  //  59: vTmp
+  const code: number[] = [];
+  const push = (...xs: number[]) => code.push(...xs);
+  const i32Const = (n: number) => push(OP_I32_CONST, ...sleb(n | 0));
+  const i64Const = (n: bigint | number) =>
+    push(OP_I64_CONST, ...(typeof n === "bigint" ? sleb64(BigInt.asIntN(64, n)) : sleb(n)));
+  const f64Zero = () => push(OP_F64_CONST, 0, 0, 0, 0, 0, 0, 0, 0);
+  const localGet = (idx: number) => push(OP_LOCAL_GET, ...uleb(idx));
+  const localSet = (idx: number) => push(OP_LOCAL_SET, ...uleb(idx));
+  const localTee = (idx: number) => push(OP_LOCAL_TEE, ...uleb(idx));
+
+  // Helper to emit shared IEEE-754 float parser [fStart(21), fEnd(22)) -> fval(57) and store to colDataPtr[tmp40]
+  const emitParseF64AndStore = (abortDepth: number) => {
+    let fDepth = abortDepth;
+    const fOpenBlock = () => {
+      push(OP_BLOCK, VOID);
+      fDepth++;
+      return fDepth;
+    };
+    const fOpenLoop = () => {
+      push(OP_LOOP, VOID);
+      fDepth++;
+      return fDepth;
+    };
+    const fOpenIf = () => {
+      push(OP_IF, VOID);
+      fDepth++;
+    };
+    const fElse = () => push(OP_ELSE);
+    const fEnd = () => {
+      push(OP_END);
+      fDepth--;
+    };
+    const fAbort = () => {
+      i32Const(1);
+      localSet(41);
+      push(OP_BR, fDepth);
+    };
+
+    const emitIs8Digits = (wLocal: number) => {
+      localGet(wLocal);
+      i64Const(0xf0f0f0f0f0f0f0f0n);
+      push(OP_I64_AND);
+      i64Const(0x3030303030303030n);
+      push(OP_I64_XOR);
+      localGet(wLocal);
+      i64Const(0x0606060606060606n);
+      push(OP_I64_ADD);
+      i64Const(0x4040404040404040n);
+      push(OP_I64_AND);
+      push(OP_I64_OR);
+      i64Const(0n);
+      push(OP_I64_EQ);
+    };
+
+    const emitParse8Digits = (wLocal: number) => {
+      localGet(wLocal);
+      i64Const(0x0f0f0f0f0f0f0f0fn);
+      push(OP_I64_AND);
+      i64Const(2561n);
+      push(OP_I64_MUL);
+      i64Const(8n);
+      push(OP_I64_SHR_U);
+      i64Const(0x00ff00ff00ff00ffn);
+      push(OP_I64_AND);
+      i64Const(6553601n);
+      push(OP_I64_MUL);
+      i64Const(16n);
+      push(OP_I64_SHR_U);
+      i64Const(0x0000ffff0000ffffn);
+      push(OP_I64_AND);
+      i64Const(42949672960001n);
+      push(OP_I64_MUL);
+      i64Const(32n);
+      push(OP_I64_SHR_U);
+    };
+
+    const dDone = fOpenBlock(); // f64Done
+
+    localGet(22);
+    localGet(21);
+    push(OP_I32_SUB);
+    localSet(26); // len
+
+    // Sign check
+    localGet(21);
+    localSet(31); // idx
+    i32Const(0);
+    localSet(32); // neg = 0
+    localGet(31);
+    push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+    localTee(33); // b
+    i32Const(45); // '-'
+    push(OP_I32_EQ);
+    fOpenIf();
+    i32Const(1);
+    localSet(32);
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localTee(31);
+    localGet(22);
+    push(OP_I32_GE_U);
+    fOpenIf();
+    fAbort();
+    fEnd();
+    fElse();
+    localGet(33);
+    i32Const(43); // '+'
+    push(OP_I32_EQ);
+    fOpenIf();
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localTee(31);
+    localGet(22);
+    push(OP_I32_GE_U);
+    fOpenIf();
+    fAbort();
+    fEnd();
+    fEnd();
+    fEnd();
+
+    // acc = 0n; hasExp = 0; overflow = 0;
+    i64Const(0);
+    localSet(55); // acc
+    i32Const(0);
+    localTee(47); // hasExp
+    localSet(50); // overflow
+
+    // Fast path when len <= 18
+    localGet(26);
+    i32Const(18);
+    push(OP_I32_LE_U);
+    fOpenIf();
+    localGet(31);
+    localSet(34); // numStart
+    i32Const(-1);
+    localSet(35); // dotPos = -1
+    localGet(22);
+    localSet(36); // mantissaEnd = fEnd
+
+    const dExpFallback = fOpenBlock();
+    const dFracPart = fOpenBlock();
+
+    const dIntBreak = fOpenBlock();
+    const dIntLoop = fOpenLoop();
+    localGet(31);
+    localGet(22);
+    push(OP_I32_GE_U, OP_BR_IF, fDepth - dIntBreak);
+
+    localGet(31);
+    push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+    localTee(33); // b
+    i32Const(48);
+    push(OP_I32_SUB);
+    localTee(37); // d
+    i32Const(9);
+    push(OP_I32_LE_U);
+    fOpenIf();
+    localGet(55);
+    i64Const(10);
+    push(OP_I64_MUL);
+    localGet(37);
+    push(OP_I64_EXTEND_I32_U);
+    push(OP_I64_ADD);
+    localSet(55);
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(31);
+    push(OP_BR, fDepth - dIntLoop);
+    fElse();
+    localGet(33);
+    i32Const(46); // '.'
+    push(OP_I32_EQ);
+    fOpenIf();
+    localGet(31);
+    localSet(35); // dotPos = idx
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(31);
+    push(OP_BR, fDepth - dFracPart);
+    fElse();
+    localGet(33);
+    i32Const(101); // 'e'
+    push(OP_I32_EQ);
+    localGet(33);
+    i32Const(69); // 'E'
+    push(OP_I32_EQ);
+    push(OP_I32_OR);
+    localGet(31);
+    localGet(34);
+    push(OP_I32_GT_U);
+    push(OP_I32_AND);
+    fOpenIf();
+    i32Const(1);
+    localSet(47);
+    localGet(31);
+    localSet(36);
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(31);
+    push(OP_BR, fDepth - dExpFallback);
+    fElse();
+    fAbort();
+    fEnd();
+    fEnd();
+    fEnd();
+    fEnd();
+    fEnd();
+
+    // Reached fEnd with NO '.' and NO 'e' -> Pure integer fast exit
+    localGet(55);
+    i64Const(9007199254740991n);
+    push(OP_I64_GT_U);
+    fOpenIf();
+    fAbort();
+    fEnd();
+    localGet(55);
+    push(OP_F64_CONVERT_I64_S);
+    localSet(57);
+    localGet(32);
+    localGet(55);
+    i64Const(0);
+    push(OP_I64_NE);
+    push(OP_I32_AND);
+    fOpenIf();
+    localGet(57);
+    push(OP_F64_NEG);
+    localSet(57);
+    fEnd();
+    push(OP_BR, fDepth - dDone);
+
+    fEnd(); // end dFracPart
+
+    // SWAR 8-digit loop for fractional digits
+    const dFrac8Break = fOpenBlock();
+    const dFrac8Loop = fOpenLoop();
+    localGet(31);
+    i32Const(8);
+    push(OP_I32_ADD);
+    localGet(22);
+    push(OP_I32_GT_U, OP_BR_IF, fDepth - dFrac8Break);
+    localGet(31);
+    push(OP_I64_LOAD, 0x00, ...uleb(INPUT_OFFSET));
+    localSet(56);
+    emitIs8Digits(56);
+    push(OP_I32_EQZ, OP_BR_IF, fDepth - dFrac8Break);
+    localGet(55);
+    i64Const(100000000n);
+    push(OP_I64_MUL);
+    emitParse8Digits(56);
+    push(OP_I64_ADD);
+    localSet(55);
+    localGet(31);
+    i32Const(8);
+    push(OP_I32_ADD);
+    localSet(31);
+    push(OP_BR, fDepth - dFrac8Loop);
+    fEnd();
+    fEnd();
+
+    // Tail scalar loop after '.'
+    const dFracTailBreak = fOpenBlock();
+    const dFracTailLoop = fOpenLoop();
+    localGet(31);
+    localGet(22);
+    push(OP_I32_GE_U, OP_BR_IF, fDepth - dFracTailBreak);
+    localGet(31);
+    push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+    localTee(33);
+    i32Const(48);
+    push(OP_I32_SUB);
+    localTee(37);
+    i32Const(9);
+    push(OP_I32_LE_U);
+    fOpenIf();
+    localGet(55);
+    i64Const(10);
+    push(OP_I64_MUL);
+    localGet(37);
+    push(OP_I64_EXTEND_I32_U);
+    push(OP_I64_ADD);
+    localSet(55);
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(31);
+    push(OP_BR, fDepth - dFracTailLoop);
+    fElse();
+    localGet(33);
+    i32Const(101);
+    push(OP_I32_EQ);
+    localGet(33);
+    i32Const(69);
+    push(OP_I32_EQ);
+    push(OP_I32_OR);
+    localGet(31);
+    localGet(34);
+    i32Const(1);
+    push(OP_I32_ADD);
+    push(OP_I32_GT_U);
+    push(OP_I32_AND);
+    fOpenIf();
+    i32Const(1);
+    localSet(47);
+    localGet(31);
+    localSet(36);
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(31);
+    push(OP_BR, fDepth - dExpFallback);
+    fElse();
+    fAbort();
+    fEnd();
+    fEnd();
+    fEnd();
+    fEnd();
+
+    // Fast decimal exit
+    localGet(22);
+    localGet(34);
+    push(OP_I32_SUB);
+    i32Const(1);
+    push(OP_I32_SUB);
+    i32Const(0);
+    push(OP_I32_LE_S);
+    fOpenIf();
+    fAbort();
+    fEnd();
+
+    localGet(55);
+    i64Const(9007199254740991n);
+    push(OP_I64_GT_U);
+    fOpenIf();
+    localGet(21);
+    localGet(22);
+    push(OP_CALL, 0);
+    localTee(57);
+    localGet(57);
+    push(OP_F64_NE);
+    fOpenIf();
+    fAbort();
+    fEnd();
+    push(OP_BR, fDepth - dDone);
+    fEnd();
+
+    localGet(55);
+    i64Const(0);
+    push(OP_I64_EQ);
+    fOpenIf();
+    f64Zero();
+    localSet(57);
+    push(OP_BR, fDepth - dDone);
+    fEnd();
+
+    localGet(55);
+    push(OP_F64_CONVERT_I64_S);
+    localSet(57);
+    localGet(22);
+    localGet(35);
+    push(OP_I32_SUB);
+    i32Const(1);
+    push(OP_I32_SUB);
+    localTee(36);
+    i32Const(0);
+    push(OP_I32_GT_S);
+    fOpenIf();
+    localGet(57);
+    localGet(36);
+    i32Const(3);
+    push(OP_I32_SHL);
+    push(OP_F64_LOAD, 0x03, ...uleb(POW10_OFFSET));
+    push(OP_F64_DIV);
+    localSet(57);
+    fEnd();
+    localGet(32);
+    fOpenIf();
+    localGet(57);
+    push(OP_F64_NEG);
+    localSet(57);
+    fEnd();
+    push(OP_BR, fDepth - dDone);
+
+    fEnd(); // end dExpFallback
+
+    localGet(35);
+    i32Const(0);
+    push(OP_I32_GE_S);
+    localTee(37);
+    fOpenIf();
+    localGet(36);
+    localGet(34);
+    push(OP_I32_SUB);
+    i32Const(1);
+    push(OP_I32_SUB);
+    localSet(34);
+    localGet(36);
+    localGet(35);
+    push(OP_I32_SUB);
+    i32Const(1);
+    push(OP_I32_SUB);
+    localSet(36);
+    fElse();
+    localGet(36);
+    localGet(34);
+    push(OP_I32_SUB);
+    localSet(34);
+    i32Const(0);
+    localSet(36);
+    fEnd();
+    localGet(37);
+    localSet(35);
+    localGet(55);
+    i64Const(9007199254740991n);
+    push(OP_I64_GT_U);
+    fOpenIf();
+    i32Const(1);
+    localSet(50);
+    fEnd();
+
+    fElse();
+    // Safe fallback mantissaLoop for >18 bytes
+    i32Const(0);
+    localTee(34);
+    localTee(35);
+    localSet(36);
+
+    const dFbBreak = fOpenBlock();
+    const dFbLoop = fOpenLoop();
+    localGet(31);
+    localGet(22);
+    push(OP_I32_GE_U, OP_BR_IF, fDepth - dFbBreak);
+    localGet(31);
+    push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+    localTee(33);
+    i32Const(48);
+    push(OP_I32_SUB);
+    localTee(37);
+    i32Const(9);
+    push(OP_I32_LE_U);
+    fOpenIf();
+    localGet(34);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(34);
+    localGet(50);
+    push(OP_I32_EQZ);
+    fOpenIf();
+    localGet(55);
+    i64Const(10);
+    push(OP_I64_MUL);
+    localGet(37);
+    push(OP_I64_EXTEND_I32_U);
+    push(OP_I64_ADD);
+    localTee(55);
+    i64Const(9007199254740991n);
+    push(OP_I64_GT_U);
+    fOpenIf();
+    i32Const(1);
+    localSet(50);
+    fEnd();
+    fEnd();
+    localGet(36);
+    localGet(35);
+    push(OP_I32_ADD);
+    localSet(36);
+    fElse();
+    localGet(33);
+    i32Const(46);
+    push(OP_I32_EQ);
+    localGet(35);
+    push(OP_I32_EQZ);
+    push(OP_I32_AND);
+    fOpenIf();
+    i32Const(1);
+    localSet(35);
+    fElse();
+    localGet(33);
+    i32Const(101);
+    push(OP_I32_EQ);
+    localGet(33);
+    i32Const(69);
+    push(OP_I32_EQ);
+    push(OP_I32_OR);
+    localGet(34);
+    i32Const(0);
+    push(OP_I32_GT_S);
+    push(OP_I32_AND);
+    fOpenIf();
+    i32Const(1);
+    localSet(47);
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(31);
+    push(OP_BR, fDepth - dFbBreak);
+    fElse();
+    fAbort();
+    fEnd();
+    fEnd();
+    fEnd();
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(31);
+    push(OP_BR, fDepth - dFbLoop);
+    fEnd();
+    fEnd();
+    fEnd();
+
+    localGet(34);
+    i32Const(0);
+    push(OP_I32_LE_S);
+    fOpenIf();
+    fAbort();
+    fEnd();
+
+    i32Const(0);
+    localTee(49);
+    localSet(48);
+
+    localGet(47);
+    fOpenIf();
+    localGet(31);
+    localGet(22);
+    push(OP_I32_GE_U);
+    fOpenIf();
+    fAbort();
+    fEnd();
+    localGet(31);
+    push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+    localTee(33);
+    i32Const(45);
+    push(OP_I32_EQ);
+    fOpenIf();
+    i32Const(1);
+    localSet(48);
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(31);
+    fElse();
+    localGet(33);
+    i32Const(43);
+    push(OP_I32_EQ);
+    fOpenIf();
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(31);
+    fEnd();
+    fEnd();
+
+    i32Const(0);
+    localSet(52);
+    const dExpBreak = fOpenBlock();
+    const dExpLoop = fOpenLoop();
+    localGet(31);
+    localGet(22);
+    push(OP_I32_GE_U, OP_BR_IF, fDepth - dExpBreak);
+    localGet(31);
+    push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+    i32Const(48);
+    push(OP_I32_SUB);
+    localTee(37);
+    i32Const(9);
+    push(OP_I32_GT_U);
+    fOpenIf();
+    fAbort();
+    fEnd();
+    localGet(52);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(52);
+    localGet(49);
+    i32Const(1000);
+    push(OP_I32_LT_S);
+    fOpenIf();
+    localGet(49);
+    i32Const(10);
+    push(OP_I32_MUL);
+    localGet(37);
+    push(OP_I32_ADD);
+    localSet(49);
+    fEnd();
+    localGet(31);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(31);
+    push(OP_BR, fDepth - dExpLoop);
+    fEnd();
+    fEnd();
+
+    localGet(52);
+    push(OP_I32_EQZ);
+    fOpenIf();
+    fAbort();
+    fEnd();
+
+    localGet(48);
+    fOpenIf();
+    i32Const(0);
+    localGet(49);
+    push(OP_I32_SUB);
+    localSet(49);
+    fEnd();
+    fEnd();
+
+    localGet(49);
+    localGet(36);
+    push(OP_I32_SUB);
+    localSet(51);
+
+    localGet(50);
+    push(OP_I32_EQZ);
+    localGet(55);
+    i64Const(0);
+    push(OP_I64_EQ);
+    push(OP_I32_AND);
+    fOpenIf();
+    f64Zero();
+    localSet(57);
+    fElse();
+
+    localGet(50);
+    push(OP_I32_EQZ);
+    localGet(51);
+    i32Const(22);
+    push(OP_I32_ADD);
+    i32Const(44);
+    push(OP_I32_LE_U);
+    push(OP_I32_AND);
+    fOpenIf();
+    localGet(55);
+    push(OP_F64_CONVERT_I64_S);
+    localSet(57);
+    localGet(51);
+    i32Const(0);
+    push(OP_I32_GT_S);
+    fOpenIf();
+    localGet(57);
+    localGet(51);
+    i32Const(3);
+    push(OP_I32_SHL);
+    push(OP_F64_LOAD, 0x03, ...uleb(POW10_OFFSET));
+    push(OP_F64_MUL);
+    localSet(57);
+    fElse();
+    localGet(51);
+    i32Const(0);
+    push(OP_I32_LT_S);
+    fOpenIf();
+    localGet(57);
+    i32Const(0);
+    localGet(51);
+    push(OP_I32_SUB);
+    i32Const(3);
+    push(OP_I32_SHL);
+    push(OP_F64_LOAD, 0x03, ...uleb(POW10_OFFSET));
+    push(OP_F64_DIV);
+    localSet(57);
+    fEnd();
+    fEnd();
+
+    localGet(32);
+    fOpenIf();
+    localGet(57);
+    f64Zero();
+    push(OP_F64_NE);
+    fOpenIf();
+    localGet(57);
+    push(OP_F64_NEG);
+    localSet(57);
+    fEnd();
+    fEnd();
+    fElse();
+    localGet(35);
+    localGet(47);
+    push(OP_I32_OR);
+    push(OP_I32_EQZ);
+    fOpenIf();
+    fAbort();
+    fEnd();
+    localGet(21);
+    localGet(22);
+    push(OP_CALL, 0);
+    localTee(57);
+    localGet(57);
+    push(OP_F64_NE);
+    fOpenIf();
+    fAbort();
+    fEnd();
+    fEnd();
+    fEnd();
+
+    fEnd(); // end dDone
+
+    localGet(40);
+    push(OP_I32_LOAD, 0x02, ...uleb(COL_DATA_PTR_OFFSET));
+    localGet(8);
+    i32Const(3);
+    push(OP_I32_SHL);
+    push(OP_I32_ADD);
+    localGet(57);
+    push(OP_F64_STORE, 0x03, 0x00);
+  };
+
+  const emitHandleCRLF = () => {
+    localGet(13);
+    i32Const(2);
+    push(OP_I32_EQ);
+    push(OP_IF, VOID);
+    localGet(1);
+    localGet(3);
+    push(OP_I32_GE_U);
+    push(OP_IF, VOID);
+    localGet(9);
+    localSet(0);
+    localGet(10);
+    localSet(1);
+    push(OP_BR, 3);
+    push(OP_END);
+    localGet(1);
+    push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+    i32Const(10);
+    push(OP_I32_EQ);
+    push(OP_IF, VOID);
+    localGet(1);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(1);
+    localGet(0);
+    localGet(2);
+    push(OP_I32_LT_U);
+    push(OP_IF, VOID);
+    localGet(0);
+    i32Const(2);
+    push(OP_I32_SHL);
+    push(OP_I32_LOAD, 0x02, ...uleb(TAPE_OFFSET));
+    localGet(1);
+    i32Const(1);
+    push(OP_I32_SUB);
+    i32Const(2);
+    push(OP_I32_SHL);
+    i32Const(1);
+    push(OP_I32_OR);
+    push(OP_I32_EQ);
+    push(OP_IF, VOID);
+    localGet(0);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(0);
+    push(OP_END);
+    push(OP_END);
+    push(OP_END);
+    push(OP_END);
+  };
+
+  i32Const(34);
+  push(SIMD, I8X16_SPLAT);
+  localSet(58); // vQuote = '"' x 16
+
+  // Initialize per-output-column state for this batch:
+  // for (colIdx = 0; colIdx < outColCount; colIdx++)
+  i32Const(0);
+  localSet(11);
+  push(OP_BLOCK, VOID);
+  push(OP_LOOP, VOID);
+  localGet(11);
+  localGet(5);
+  push(OP_I32_GE_U, OP_BR_IF, 1);
+
+  localGet(11);
+  i32Const(2);
+  push(OP_I32_SHL);
+  localTee(40); // colIdx << 2
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_MODE_OFFSET));
+  localTee(25); // mode
+  i32Const(2);
+  push(OP_I32_EQ);
+  push(OP_IF, VOID);
+  // mode === 2 (STR): colStrPos[colIdx] = colDataPtr[colIdx]; colStrBase[colIdx] -= colDataPtr[colIdx]
+  localGet(40);
+  localGet(40);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_DATA_PTR_OFFSET));
+  localTee(42);
+  push(OP_I32_STORE, 0x02, ...uleb(COL_STR_POS_OFFSET));
+  localGet(40);
+  localGet(40);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_STR_BASE_OFFSET));
+  localGet(42);
+  push(OP_I32_SUB);
+  push(OP_I32_STORE, 0x02, ...uleb(COL_STR_BASE_OFFSET));
+  push(OP_ELSE);
+  localGet(25);
+  i32Const(3);
+  push(OP_I32_EQ);
+  push(OP_IF, VOID);
+  // mode === 3 (BOOL): zero ((boolBitOffset + maxRows + 7) >>> 3) bytes (rounded up to 8B words)
+  localGet(40);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_DATA_PTR_OFFSET));
+  localTee(42); // initPtr
+  localGet(7);
+  localGet(6);
+  push(OP_I32_ADD);
+  i32Const(14);
+  push(OP_I32_ADD);
+  i32Const(-8);
+  push(OP_I32_AND);
+  push(OP_I32_ADD);
+  localSet(43); // initEnd
+  push(OP_BLOCK, VOID);
+  push(OP_LOOP, VOID);
+  localGet(42);
+  localGet(43);
+  push(OP_I32_GE_U, OP_BR_IF, 1);
+  localGet(42);
+  i64Const(0);
+  push(OP_I64_STORE, 0x00, 0x00);
+  localGet(42);
+  i32Const(8);
+  push(OP_I32_ADD);
+  localSet(42);
+  push(OP_BR, 0);
+  push(OP_END);
+  push(OP_END);
+  push(OP_END);
+  push(OP_END);
+
+  localGet(11);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(11);
+  push(OP_BR, 0);
+  push(OP_END);
+  push(OP_END);
+
+  // lastCol = inputColCount - 1; rowsDone = 0;
+  localGet(4);
+  i32Const(1);
+  push(OP_I32_SUB);
+  localSet(12);
+  i32Const(0);
+  localSet(8);
+
+  push(OP_BLOCK, VOID); // packOut block
+
+  // rowLoop (general path)
+  push(OP_BLOCK, VOID); // rowBreak = 1
+  push(OP_LOOP, VOID); // rowCont = 0
+
+  // if (rowsDone >= maxRows) break rowLoop;
+  localGet(8);
+  localGet(6);
+  push(OP_I32_GE_U, OP_BR_IF, 1);
+
+  // if (k + inputColCount > eventCount) break rowLoop;
+  localGet(0);
+  localGet(4);
+  push(OP_I32_ADD);
+  localGet(2);
+  push(OP_I32_GT_U, OP_BR_IF, 1);
+
+  // rowK = k; rowP0 = p0; aborted = 0; colIdx = 0;
+  localGet(0);
+  localSet(9);
+  localGet(1);
+  localSet(10);
+  i32Const(0);
+  localTee(41);
+  localSet(11);
+
+  // colLoop: block (break=1) { loop (cont=0) {
+  push(OP_BLOCK, VOID);
+  push(OP_LOOP, VOID);
+  localGet(11);
+  localGet(4);
+  push(OP_I32_GE_U, OP_BR_IF, 1);
+
+  // if (k >= eventCount) { aborted = 1; break colLoop; }
+  localGet(0);
+  localGet(2);
+  push(OP_I32_GE_U);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 2); // break colLoop (0=if, 1=loop, 2=block)
+  push(OP_END);
+
+  // ev = tape[k]; ek = ev & 3; pos = ev >>> 2;
+  localGet(0);
+  i32Const(2);
+  push(OP_I32_SHL);
+  push(OP_I32_LOAD, 0x02, ...uleb(TAPE_OFFSET));
+  localTee(14);
+  i32Const(3);
+  push(OP_I32_AND);
+  localSet(15);
+  localGet(14);
+  i32Const(2);
+  push(OP_I32_SHR_U);
+  localSet(16);
+
+  // Fast common case: unquoted delimiter before lastCol (ek === 0 && colIdx < lastCol)
+  localGet(15);
+  push(OP_I32_EQZ);
+  localGet(11);
+  localGet(12);
+  push(OP_I32_LT_U);
+  push(OP_I32_AND);
+  push(OP_IF, VOID);
+  localGet(1);
+  localSet(21);
+  localGet(16);
+  localSet(22);
+  i32Const(0);
+  localTee(23);
+  localSet(45);
+  localGet(16);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(1);
+  localGet(0);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(0);
+  i32Const(0);
+  localSet(13);
+  push(OP_ELSE);
+  // if (ek === 3) { ... } else { ... }
+  localGet(15);
+  i32Const(3);
+  push(OP_I32_EQ);
+  push(OP_IF, VOID);
+
+  // Quoted cell check: pos === p0 && k + 2 < eventCount
+  localGet(16);
+  localGet(1);
+  push(OP_I32_NE);
+  localGet(0);
+  i32Const(2);
+  push(OP_I32_ADD);
+  localGet(2);
+  push(OP_I32_GE_U);
+  push(OP_I32_OR);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 4); // break colLoop (0=inner if, 1=quoteIf, 2=fastElse, 3=loop, 4=block)
+  push(OP_END);
+
+  // hasEscaped = 0; closeIdx = k + 1;
+  i32Const(0);
+  localSet(45);
+  localGet(0);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(44);
+
+  // Single findClose block: fast 1-shot exit on unescaped quoted cell, else drop into one shared findLoop.
+  push(OP_BLOCK, VOID); // $haveClose (from here, colBlock is 5)
+  localGet(44);
+  i32Const(2);
+  push(OP_I32_SHL);
+  push(OP_I32_LOAD, 0x02, ...uleb(TAPE_OFFSET));
+  localTee(17); // ev1
+  i32Const(3);
+  push(OP_I32_AND);
+  i32Const(3);
+  push(OP_I32_EQ);
+  push(OP_IF, VOID); // colBlock = 6
+  localGet(17);
+  i32Const(2);
+  push(OP_I32_SHR_U);
+  localSet(19); // qEnd
+  localGet(44);
+  i32Const(2);
+  push(OP_I32_SHL);
+  push(OP_I32_LOAD, 0x02, ...uleb(TAPE_OFFSET + 4));
+  localTee(18); // ev2
+  i32Const(3);
+  push(OP_I32_AND);
+  localTee(20); // ek2
+  i32Const(3);
+  push(OP_I32_NE);
+  push(OP_IF, VOID); // colBlock = 7
+  push(OP_BR, 2); // 0=if(ek2!=3), 1=if(ek1==3), 2=$haveClose
+  push(OP_END);
+  // ek2 === 3: escaped "" if adjacent, else abort
+  localGet(18);
+  i32Const(2);
+  push(OP_I32_SHR_U);
+  localGet(19);
+  i32Const(1);
+  push(OP_I32_ADD);
+  push(OP_I32_NE);
+  push(OP_IF, VOID); // 0=if, 1=if(ek1==3), 2=$haveClose, 3=quoteIf, 4=fastElse, 5=colLoop, 6=colBlock
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 6); // colBlock
+  push(OP_END);
+  i32Const(1);
+  localSet(45);
+  localGet(44);
+  i32Const(2);
+  push(OP_I32_ADD);
+  localSet(44);
+  push(OP_ELSE);
+  localGet(44);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(44);
+  push(OP_END);
+
+  push(OP_BLOCK, VOID); // 1=findBlock
+  push(OP_LOOP, VOID);  // 0=findLoop, 1=findBlock, 2=$haveClose, 3=quoteIf, 4=fastElse, 5=colLoop, 6=colBlock
+  localGet(44);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localGet(2);
+  push(OP_I32_GE_U);
+  push(OP_IF, VOID); // 0=if, 1=findLoop, ..., 7=colBlock
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 7);
+  push(OP_END);
+  localGet(44);
+  i32Const(2);
+  push(OP_I32_SHL);
+  push(OP_I32_LOAD, 0x02, ...uleb(TAPE_OFFSET));
+  localTee(17);
+  i32Const(3);
+  push(OP_I32_AND);
+  i32Const(3);
+  push(OP_I32_NE);
+  push(OP_IF, VOID);
+  localGet(44);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(44);
+  push(OP_BR, 1); // continue findLoop
+  push(OP_END);
+  localGet(17);
+  i32Const(2);
+  push(OP_I32_SHR_U);
+  localSet(19);
+  localGet(44);
+  i32Const(2);
+  push(OP_I32_SHL);
+  push(OP_I32_LOAD, 0x02, ...uleb(TAPE_OFFSET + 4));
+  localTee(18);
+  i32Const(3);
+  push(OP_I32_AND);
+  localTee(20);
+  i32Const(3);
+  push(OP_I32_EQ);
+  localGet(18);
+  i32Const(2);
+  push(OP_I32_SHR_U);
+  localGet(19);
+  i32Const(1);
+  push(OP_I32_ADD);
+  push(OP_I32_EQ);
+  push(OP_I32_AND);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(45);
+  localGet(44);
+  i32Const(2);
+  push(OP_I32_ADD);
+  localSet(44);
+  push(OP_BR, 1); // continue findLoop
+  push(OP_END);
+  push(OP_BR, 1); // break findBlock -> falls out of $haveClose
+  push(OP_END); // end findLoop
+  push(OP_END); // end findBlock
+  push(OP_END); // end $haveClose
+
+  // Check (ev2 >>> 2) !== qEnd + 1
+  localGet(18);
+  i32Const(2);
+  push(OP_I32_SHR_U);
+  localGet(19);
+  i32Const(1);
+  push(OP_I32_ADD);
+  push(OP_I32_NE);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 4);
+  push(OP_END);
+
+  // Check separator kind ek2
+  localGet(11);
+  localGet(12);
+  push(OP_I32_LT_U);
+  push(OP_IF, VOID);
+  localGet(20);
+  i32Const(0);
+  push(OP_I32_NE);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 5);
+  push(OP_END);
+  push(OP_ELSE);
+  localGet(20);
+  i32Const(1);
+  push(OP_I32_NE);
+  localGet(20);
+  i32Const(2);
+  push(OP_I32_NE);
+  push(OP_I32_AND);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 5);
+  push(OP_END);
+  push(OP_END);
+
+  // fStart = p0 + 1; fEnd = qEnd; quoted = 1; p0 = qEnd + 2; k = closeIdx + 2; lastKind = ek2;
+  localGet(1);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(21);
+  localGet(19);
+  localSet(22);
+  i32Const(1);
+  localSet(23);
+  localGet(19);
+  i32Const(2);
+  push(OP_I32_ADD);
+  localSet(1);
+  localGet(44);
+  i32Const(2);
+  push(OP_I32_ADD);
+  localSet(0);
+  localGet(20);
+  localSet(13);
+
+  push(OP_ELSE); // Unquoted lastCol (or invalid delimiter before lastCol)
+  i32Const(0);
+  localSet(45);
+  localGet(11);
+  localGet(12);
+  push(OP_I32_LT_U);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 5);
+  push(OP_END);
+  localGet(15);
+  i32Const(1);
+  push(OP_I32_NE);
+  localGet(15);
+  i32Const(2);
+  push(OP_I32_NE);
+  push(OP_I32_AND);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 5);
+  push(OP_END);
+
+  localGet(1);
+  localSet(21);
+  localGet(16);
+  localSet(22);
+  i32Const(0);
+  localSet(23);
+  localGet(16);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(1);
+  localGet(0);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(0);
+  localGet(15);
+  localSet(13);
+
+  localGet(12);
+  push(OP_I32_EQZ);
+  localGet(22);
+  localGet(21);
+  push(OP_I32_EQ);
+  push(OP_I32_AND);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 4);
+  push(OP_END);
+
+  push(OP_END); // end quote / unquoted
+  push(OP_END); // end fast unquoted else
+
+  // outC = colMap[colIdx]
+  localGet(11);
+  i32Const(2);
+  push(OP_I32_SHL);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_MAP_OFFSET));
+  localTee(24);
+  i32Const(0);
+  push(OP_I32_GE_S);
+  push(OP_IF, VOID);
+
+  localGet(24);
+  i32Const(2);
+  push(OP_I32_SHL);
+  localTee(40); // outC << 2
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_MODE_OFFSET));
+  localTee(25);
+
+  i32Const(2);
+  push(OP_I32_EQ);
+  push(OP_IF, VOID);
+  // ===== MODE_STR =====
+  localGet(22);
+  localGet(21);
+  push(OP_I32_SUB);
+  localSet(26); // len
+
+  localGet(40);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_STR_POS_OFFSET));
+  localTee(27); // dst
+  localGet(26);
+  push(OP_I32_ADD);
+  localTee(28); // newDst
+  localGet(40);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_STR_END_OFFSET));
+  push(OP_I32_GT_U);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 4); // break colLoop (0=if, 1=modeIf, 2=outCIf, 3=loop, 4=block)
+  push(OP_END);
+
+  localGet(26);
+  i32Const(0);
+  push(OP_I32_GT_S);
+  push(OP_IF, VOID);
+  localGet(21);
+  i32Const(INPUT_OFFSET);
+  push(OP_I32_ADD);
+  localSet(29); // srcPtr
+
+  localGet(45); // hasEscaped
+  push(OP_IF, VOID);
+  // Escaped quotes: SIMD v128 scan & copy for "" -> " unescaping (safe with 16B tail slack)
+  localGet(22);
+  i32Const(INPUT_OFFSET);
+  push(OP_I32_ADD);
+  localSet(46); // srcEnd
+  push(OP_BLOCK, VOID); // escBreak (1)
+  push(OP_LOOP, VOID);  // escLoop (0)
+  localGet(46);
+  localGet(29);
+  push(OP_I32_SUB);
+  localTee(30); // rem = srcEnd - srcPtr
+  push(OP_I32_EQZ, OP_BR_IF, 1);
+
+  localGet(29);
+  push(SIMD, V128_LOAD, 0x00, 0x00);
+  localSet(59); // vTmp
+
+  localGet(27);
+  localGet(59);
+  push(SIMD, V128_STORE, 0x00, 0x00);
+
+  localGet(59);
+  localGet(58);
+  push(SIMD, I8X16_EQ, SIMD, I8X16_BITMASK);
+  localSet(53); // mask
+
+  localGet(30);
+  i32Const(16);
+  push(OP_I32_LT_U);
+  push(OP_IF, VOID);
+  localGet(53);
+  i32Const(1);
+  localGet(30);
+  push(OP_I32_SHL);
+  i32Const(1);
+  push(OP_I32_SUB, OP_I32_AND);
+  localSet(53);
+  push(OP_END);
+
+  localGet(53);
+  push(OP_I32_EQZ);
+  push(OP_IF, VOID);
+  // No quotes in this chunk
+  localGet(30);
+  i32Const(16);
+  push(OP_I32_GE_U);
+  push(OP_IF, VOID);
+  localGet(27);
+  i32Const(16);
+  push(OP_I32_ADD);
+  localSet(27);
+  localGet(29);
+  i32Const(16);
+  push(OP_I32_ADD);
+  localSet(29);
+  push(OP_BR, 2); // continue escLoop
+  push(OP_ELSE);
+  localGet(27);
+  localGet(30);
+  push(OP_I32_ADD);
+  localSet(27);
+  push(OP_BR, 3); // break escBreak
+  push(OP_END);
+  push(OP_ELSE);
+  // Found quote at qPos = ctz(mask)
+  localGet(53);
+  push(OP_I32_CTZ);
+  localTee(54); // qPos
+  i32Const(1);
+  push(OP_I32_ADD);
+  localTee(40); // step = qPos + 1 (tmp 40 unused until after copy)
+  localGet(27);
+  push(OP_I32_ADD);
+  localSet(27);
+  localGet(29);
+  localGet(40);
+  push(OP_I32_ADD);
+  localTee(29);
+  localGet(46);
+  push(OP_I32_LT_U);
+  push(OP_IF, VOID);
+  localGet(29);
+  push(OP_I32_LOAD8_U, 0x00, 0x00);
+  i32Const(34);
+  push(OP_I32_EQ);
+  push(OP_IF, VOID);
+  localGet(29);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(29);
+  push(OP_END);
+  push(OP_END);
+  push(OP_BR, 1); // continue escLoop
+  push(OP_END);
+  push(OP_END);
+  push(OP_END);
+  // Restore tmp local 40 = outC << 2 and set newDst = dst
+  localGet(24);
+  i32Const(2);
+  push(OP_I32_SHL);
+  localSet(40);
+  localGet(27);
+  localSet(28); // newDst = dst
+  push(OP_ELSE);
+  // Fast unescaped copy: SIMD v128 (safe with 16B tail slack)
+  localGet(26);
+  i32Const(16);
+  push(OP_I32_LE_U);
+  push(OP_IF, VOID);
+  localGet(27);
+  localGet(29);
+  push(SIMD, V128_LOAD, 0x00, 0x00);
+  push(SIMD, V128_STORE, 0x00, 0x00);
+  push(OP_ELSE);
+  localGet(26);
+  localSet(30); // rem
+
+  push(OP_BLOCK, VOID);
+  push(OP_LOOP, VOID);
+  localGet(30);
+  i32Const(16);
+  push(OP_I32_LT_U, OP_BR_IF, 1);
+  localGet(27);
+  localGet(29);
+  push(SIMD, V128_LOAD, 0x00, 0x00);
+  push(SIMD, V128_STORE, 0x00, 0x00);
+  localGet(27);
+  i32Const(16);
+  push(OP_I32_ADD);
+  localSet(27);
+  localGet(29);
+  i32Const(16);
+  push(OP_I32_ADD);
+  localSet(29);
+  localGet(30);
+  i32Const(16);
+  push(OP_I32_SUB);
+  localSet(30);
+  push(OP_BR, 0);
+  push(OP_END);
+  push(OP_END);
+
+  localGet(30);
+  push(OP_IF, VOID);
+  localGet(27);
+  localGet(29);
+  push(SIMD, V128_LOAD, 0x00, 0x00);
+  push(SIMD, V128_STORE, 0x00, 0x00);
+  push(OP_END);
+  push(OP_END); // end len <= 16 else
+  push(OP_END); // end hasEscaped else
+  push(OP_END); // end if len > 0
+
+  // colStrPos[outC] = newDst
+  localGet(40);
+  localGet(28);
+  push(OP_I32_STORE, 0x02, ...uleb(COL_STR_POS_OFFSET));
+
+  // colOffsPtr[outC][(rowsDone + 1) << 2] = newDst + (colStrBase[outC] - colDataPtr[outC])
+  localGet(40);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_OFFS_PTR_OFFSET));
+  localGet(8);
+  i32Const(1);
+  push(OP_I32_ADD);
+  i32Const(2);
+  push(OP_I32_SHL);
+  push(OP_I32_ADD);
+  localGet(28);
+  localGet(40);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_STR_BASE_OFFSET));
+  push(OP_I32_ADD);
+  push(OP_I32_STORE, 0x02, 0x00);
+
+  push(OP_ELSE);
+  localGet(25);
+  i32Const(1);
+  push(OP_I32_EQ);
+  push(OP_IF, VOID);
+  // ===== MODE_F64 =====
+  // Reject quoted or empty cells
+  localGet(23);
+  localGet(22);
+  localGet(21);
+  push(OP_I32_LE_U);
+  push(OP_I32_OR);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 5); // break colLoop (0=if, 1=f64if, 2=strElse, 3=outCIf, 4=loop, 5=block)
+  push(OP_END);
+
+  emitParseF64AndStore(4);
+
+
+  push(OP_ELSE);
+  // ===== MODE_BOOL =====
+  localGet(23);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 5); // break colLoop (0=if, 1=boolElse, 2=f64Else, 3=outCIf, 4=loop, 5=block)
+  push(OP_END);
+
+  localGet(22);
+  localGet(21);
+  push(OP_I32_SUB);
+  localTee(26); // len
+  i32Const(4);
+  push(OP_I32_EQ);
+  push(OP_IF, VOID);
+  localGet(21);
+  push(OP_I32_LOAD, 0x00, ...uleb(INPUT_OFFSET));
+  i32Const(0x65757274); // "true"
+  push(OP_I32_EQ);
+  push(OP_IF, VOID);
+  localGet(7);
+  localGet(8);
+  push(OP_I32_ADD);
+  localTee(38); // bitIdx
+  i32Const(3);
+  push(OP_I32_SHR_U);
+  localGet(40);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_DATA_PTR_OFFSET));
+  push(OP_I32_ADD);
+  localTee(39); // bPtr
+  localGet(39);
+  push(OP_I32_LOAD8_U, 0x00, 0x00);
+  i32Const(1);
+  localGet(38);
+  i32Const(7);
+  push(OP_I32_AND);
+  push(OP_I32_SHL);
+  push(OP_I32_OR);
+  push(OP_I32_STORE8, 0x00, 0x00);
+  push(OP_ELSE);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 6);
+  push(OP_END);
+  push(OP_ELSE);
+  localGet(26);
+  i32Const(5);
+  push(OP_I32_EQ);
+  push(OP_IF, VOID);
+  localGet(21);
+  push(OP_I32_LOAD, 0x00, ...uleb(INPUT_OFFSET));
+  i32Const(0x736c6166); // "fals"
+  push(OP_I32_EQ);
+  localGet(21);
+  push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET + 4));
+  i32Const(101); // 'e'
+  push(OP_I32_EQ);
+  push(OP_I32_AND);
+  push(OP_I32_EQZ);
+  push(OP_IF, VOID);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 6);
+  push(OP_END);
+  push(OP_ELSE);
+  i32Const(1);
+  localSet(41);
+  push(OP_BR, 6);
+  push(OP_END);
+  push(OP_END);
+
+  push(OP_END); // end f64 / bool
+  push(OP_END); // end str / rest
+  push(OP_END); // end outC >= 0
+
+  localGet(11);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(11);
+  push(OP_BR, 0);
+  push(OP_END); // end colLoop
+  push(OP_END); // end colBlock
+
+  // If aborted: k = rowK; p0 = rowP0; break rowLoop;
+  localGet(41);
+  push(OP_IF, VOID);
+  localGet(9);
+  localSet(0);
+  localGet(10);
+  localSet(1);
+  push(OP_BR, 2); // break rowLoop (0=if, 1=rowLoop, 2=rowBlock)
+  push(OP_END);
+
+  emitHandleCRLF();
+
+  // rowsDone++
+  localGet(8);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(8);
+  push(OP_BR, 0);
+  push(OP_END); // end rowLoop
+  push(OP_END); // end rowBlock
+
+  push(OP_END); // end packOut block
+
+  // Store outK @ 8, outP0 @ 12, rowsDone @ 16
+  i32Const(8);
+  localGet(0);
+  push(OP_I32_STORE, 0x02, 0x00);
+  i32Const(12);
+  localGet(1);
+  push(OP_I32_STORE, 0x02, 0x00);
+  i32Const(16);
+  localGet(8);
+  push(OP_I32_STORE, 0x02, 0x00);
+
+  localGet(8);
+  push(OP_END);
+
+  return [
+    ...uleb(4), // 4 local groups
+    ...uleb(47), // locals 8..54 = 47 i32s
+    TYPE_I32,
+    ...uleb(2), // locals 55..56 = 2 i64s
+    TYPE_I64,
+    ...uleb(1), // local 57 = 1 f64
+    TYPE_F64,
+    ...uleb(2), // locals 58..59 = 2 v128s
+    TYPE_V128,
+    ...code,
+  ];
+}
+
+function buildPackAllF64FuncBody(): number[] {
+  // Params:
+  //   0: pStart
+  //   1: chunkLen
+  //   2: delimCode
+  //   3: colCount (>= 2, all identity MODE_F64)
+  //   4: maxRows
+  // Locals (i32):
+  //   5: rowsDone
+  //   6: p
+  //   7: rowP
+  //   8: colIdx
+  //   9: lastCol
+  //  10: b
+  //  11: d
+  //  12: neg
+  //  13: fStart
+  //  14: numStart
+  //  15: dotPos
+  //  16: fracDigits
+  //  17: expNeg
+  //  18: expVal
+  //  19: expDigits
+  //  20: netExp
+  //  21: aborted
+  //  22: mantSpan
+  // Locals (i64):
+  //  23: acc
+  //  24: swarW8
+  // Locals (f64):
+  //  25: fval
+  const code: number[] = [];
+  const push = (...xs: number[]) => code.push(...xs);
+  const i32Const = (n: number) => push(OP_I32_CONST, ...sleb(n | 0));
+  const i64Const = (n: bigint | number) =>
+    push(OP_I64_CONST, ...(typeof n === "bigint" ? sleb64(BigInt.asIntN(64, n)) : sleb(n)));
+  const f64Zero = () => push(OP_F64_CONST, 0, 0, 0, 0, 0, 0, 0, 0);
+  const localGet = (idx: number) => push(OP_LOCAL_GET, ...uleb(idx));
+  const localSet = (idx: number) => push(OP_LOCAL_SET, ...uleb(idx));
+  const localTee = (idx: number) => push(OP_LOCAL_TEE, ...uleb(idx));
+
+  let depth = 0;
+  const openBlock = () => {
+    push(OP_BLOCK, VOID);
+    return ++depth;
+  };
+  const openLoop = () => {
+    push(OP_LOOP, VOID);
+    return ++depth;
+  };
+  const openIf = () => {
+    push(OP_IF, VOID);
+    depth++;
+  };
+  const elseB = () => push(OP_ELSE);
+  const endB = () => {
+    push(OP_END);
+    depth--;
+  };
+  const brTo = (target: number) => push(OP_BR, depth - target);
+  const brIfTo = (target: number) => push(OP_BR_IF, depth - target);
+
+  i32Const(0);
+  localSet(5); // rowsDone = 0
+  localGet(0);
+  localSet(6); // p = pStart
+  localGet(3);
+  i32Const(1);
+  push(OP_I32_SUB);
+  localSet(9); // lastCol = colCount - 1
+
+  // Place a NUL (0x00) sentinel byte at INPUT_OFFSET + chunkLen (safe: tape isn't used in packAllF64).
+  // Eliminates per-byte `p >= chunkLen` checks in sign and digit loops.
+  localGet(1);
+  i32Const(0);
+  push(OP_I32_STORE8, 0x00, ...uleb(INPUT_OFFSET));
+
+  const dRowBreak = openBlock();
+  const dRowLoop = openLoop();
+
+  // if (rowsDone >= maxRows || p >= chunkLen) break;
+  localGet(5);
+  localGet(4);
+  push(OP_I32_GE_U);
+  localGet(6);
+  localGet(1);
+  push(OP_I32_GE_U);
+  push(OP_I32_OR);
+  brIfTo(dRowBreak);
+
+  localGet(6);
+  localSet(7); // rowP = p
+  i32Const(0);
+  localTee(21); // aborted = 0
+  localSet(8); // colIdx = 0
+
+  const dColBreak = openBlock();
+  const dColLoop = openLoop();
+  localGet(8);
+  localGet(3);
+  push(OP_I32_GE_U);
+  brIfTo(dColBreak);
+
+  const dCellDone = openBlock();
+  const abortRow = () => {
+    i32Const(1);
+    localSet(21);
+    brTo(dColBreak);
+  };
+
+  localGet(6);
+  localSet(13); // fStart = p
+  i32Const(0);
+  localSet(12); // neg = 0
+  i64Const(0);
+  localSet(23); // acc = 0n
+
+  // Check optional sign (NUL sentinel ensures p never walks past chunkLen)
+  localGet(6);
+  push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+  localTee(10); // b
+  i32Const(45); // '-'
+  push(OP_I32_EQ);
+  openIf();
+  i32Const(1);
+  localSet(12);
+  localGet(6);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(6);
+  elseB();
+  localGet(10);
+  i32Const(43); // '+'
+  push(OP_I32_EQ);
+  openIf();
+  localGet(6);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(6);
+  endB();
+  endB();
+
+  localGet(6);
+  localSet(14); // numStart = p
+
+  // Helper to test if b (local 10) is valid separator for colIdx === lastCol vs < lastCol.
+  // Leaves i32 (0/1) on stack.
+  const emitIsSep = () => {
+    localGet(8);
+    localGet(9);
+    push(OP_I32_LT_U);
+    push(OP_IF, 0x7f); // returns i32
+    localGet(10);
+    localGet(2);
+    push(OP_I32_EQ);
+    push(OP_ELSE);
+    localGet(10);
+    i32Const(10);
+    push(OP_I32_EQ);
+    localGet(10);
+    i32Const(13);
+    push(OP_I32_EQ);
+    push(OP_I32_OR);
+    push(OP_END);
+  };
+
+  // Helper to consume separator byte at p (local 6) when b (local 10) is already verified sep.
+  // Handles CR+LF safely across chunk boundary.
+  const emitConsumeSep = () => {
+    localGet(6);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(6);
+    localGet(10);
+    i32Const(13);
+    push(OP_I32_EQ);
+    openIf();
+    // CR must have next byte available within chunkLen to distinguish \r vs \r\n safely
+    localGet(6);
+    localGet(1);
+    push(OP_I32_GE_U);
+    openIf();
+    abortRow();
+    endB();
+    localGet(6);
+    push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+    i32Const(10);
+    push(OP_I32_EQ);
+    openIf();
+    localGet(6);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(6);
+    endB();
+    endB();
+  };
+
+  const emitIs8Digits = (wLocal: number) => {
+    localGet(wLocal);
+    i64Const(0xf0f0f0f0f0f0f0f0n);
+    push(OP_I64_AND);
+    i64Const(0x3030303030303030n);
+    push(OP_I64_XOR);
+    localGet(wLocal);
+    i64Const(0x0606060606060606n);
+    push(OP_I64_ADD);
+    i64Const(0x4040404040404040n);
+    push(OP_I64_AND);
+    push(OP_I64_OR);
+    i64Const(0n);
+    push(OP_I64_EQ);
+  };
+
+  const emitParse8Digits = (wLocal: number) => {
+    localGet(wLocal);
+    i64Const(0x0f0f0f0f0f0f0f0fn);
+    push(OP_I64_AND);
+    i64Const(2561n);
+    push(OP_I64_MUL);
+    i64Const(8n);
+    push(OP_I64_SHR_U);
+    i64Const(0x00ff00ff00ff00ffn);
+    push(OP_I64_AND);
+    i64Const(6553601n);
+    push(OP_I64_MUL);
+    i64Const(16n);
+    push(OP_I64_SHR_U);
+    i64Const(0x0000ffff0000ffffn);
+    push(OP_I64_AND);
+    i64Const(42949672960001n);
+    push(OP_I64_MUL);
+    i64Const(32n);
+    push(OP_I64_SHR_U);
+  };
+
+  // Integer digit loop: accumulate unconditionally; validate length <= 18 after loop.
+  // (<= 18 decimal digits always fits in signed i64 without wraparound; NUL sentinel stops at chunkLen.)
+  const dIntBreak = openBlock();
+  const dIntLoop = openLoop();
+  localGet(6);
+  push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+  localTee(10);
+  i32Const(48);
+  push(OP_I32_SUB);
+  localTee(11);
+  i32Const(9);
+  push(OP_I32_LE_U);
+  openIf();
+  localGet(23);
+  i64Const(10);
+  push(OP_I64_MUL);
+  localGet(11);
+  push(OP_I64_EXTEND_I32_U);
+  push(OP_I64_ADD);
+  localSet(23);
+  localGet(6);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(6);
+  brTo(dIntLoop);
+  endB();
+  brTo(dIntBreak);
+  endB(); // end dIntLoop
+  endB(); // end dIntBreak
+
+  // Pure integer exit if b === expectedSep
+  emitIsSep();
+  openIf();
+  localGet(6);
+  localGet(14);
+  push(OP_I32_LE_U); // empty integer
+  localGet(6);
+  localGet(14);
+  push(OP_I32_SUB);
+  i32Const(18);
+  push(OP_I32_GT_U); // >18 digits -> unsafe/re-parse cleanly on general path
+  push(OP_I32_OR);
+  localGet(23);
+  i64Const(9007199254740991n);
+  push(OP_I64_GT_U); // unsafe int (> MAX_SAFE_INTEGER)
+  push(OP_I32_OR);
+  openIf();
+  abortRow();
+  endB();
+  localGet(23);
+  push(OP_F64_CONVERT_I64_S);
+  localSet(25);
+  localGet(12);
+  localGet(23);
+  i64Const(0);
+  push(OP_I64_NE);
+  push(OP_I32_AND);
+  openIf();
+  localGet(25);
+  push(OP_F64_NEG);
+  localSet(25);
+  endB();
+  emitConsumeSep();
+  brTo(dCellDone);
+  endB();
+
+  i32Const(-1);
+  localSet(15); // dotPos = -1
+  i32Const(0);
+  localSet(16); // fracDigits = 0
+
+  // Fraction part if b === '.'
+  localGet(10);
+  i32Const(46);
+  push(OP_I32_EQ);
+  openIf();
+  localGet(6);
+  localSet(15); // dotPos = p
+  localGet(6);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(6);
+
+  // One-shot SWAR 8-digit fast block after '.' when <= 10 int digits so 8 more fits in 18 digits
+  localGet(6);
+  localGet(14);
+  push(OP_I32_SUB);
+  i32Const(11);
+  push(OP_I32_LE_U);
+  localGet(6);
+  i32Const(8);
+  push(OP_I32_ADD);
+  localGet(1);
+  push(OP_I32_LT_U);
+  push(OP_I32_AND);
+  openIf();
+  localGet(6);
+  push(OP_I64_LOAD, 0x00, ...uleb(INPUT_OFFSET));
+  localSet(24); // swarW8
+  emitIs8Digits(24);
+  openIf();
+  localGet(23);
+  i64Const(100000000n);
+  push(OP_I64_MUL);
+  emitParse8Digits(24);
+  push(OP_I64_ADD);
+  localSet(23);
+  localGet(6);
+  i32Const(8);
+  push(OP_I32_ADD);
+  localSet(6);
+  endB();
+  endB();
+
+  const dFracBreak = openBlock();
+  const dFracLoop = openLoop();
+  localGet(6);
+  push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+  localTee(10);
+  i32Const(48);
+  push(OP_I32_SUB);
+  localTee(11);
+  i32Const(9);
+  push(OP_I32_LE_U);
+  openIf();
+  localGet(23);
+  i64Const(10);
+  push(OP_I64_MUL);
+  localGet(11);
+  push(OP_I64_EXTEND_I32_U);
+  push(OP_I64_ADD);
+  localSet(23);
+  localGet(6);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(6);
+  brTo(dFracLoop);
+  endB();
+  brTo(dFracBreak);
+  endB(); // end dFracLoop
+  endB(); // end dFracBreak
+
+  // Ensure at least 1 digit across int + frac: (p - numStart - 1) > 0
+  localGet(6);
+  localGet(14);
+  push(OP_I32_SUB);
+  i32Const(1);
+  push(OP_I32_SUB);
+  i32Const(0);
+  push(OP_I32_LE_S);
+  openIf();
+  abortRow();
+  endB();
+
+  localGet(6);
+  localGet(15);
+  push(OP_I32_SUB);
+  i32Const(1);
+  push(OP_I32_SUB);
+  localSet(16); // fracDigits
+
+  emitIsSep();
+  openIf();
+  localGet(6);
+  localGet(14);
+  push(OP_I32_SUB);
+  i32Const(19);
+  push(OP_I32_LE_U); // <= 18 digits + 1 dot -> no i64 overflow!
+  openIf();
+  localGet(23);
+  i64Const(0);
+  push(OP_I64_EQ);
+  openIf();
+  f64Zero();
+  localSet(25);
+  elseB();
+  localGet(23);
+  i64Const(9007199254740991n);
+  push(OP_I64_LE_U);
+  localGet(16);
+  i32Const(22);
+  push(OP_I32_LE_U);
+  push(OP_I32_AND);
+  openIf();
+  localGet(23);
+  push(OP_F64_CONVERT_I64_S);
+  localSet(25);
+  localGet(16);
+  i32Const(0);
+  push(OP_I32_GT_S);
+  openIf();
+  localGet(25);
+  localGet(16);
+  i32Const(3);
+  push(OP_I32_SHL);
+  push(OP_F64_LOAD, 0x03, ...uleb(POW10_OFFSET));
+  push(OP_F64_DIV);
+  localSet(25);
+  endB();
+  localGet(12);
+  openIf();
+  localGet(25);
+  push(OP_F64_NEG);
+  localSet(25);
+  endB();
+  elseB();
+  localGet(13);
+  localGet(6);
+  push(OP_CALL, 0);
+  localTee(25);
+  localGet(25);
+  push(OP_F64_NE);
+  openIf();
+  abortRow();
+  endB();
+  endB();
+  endB();
+  elseB();
+  localGet(13);
+  localGet(6);
+  push(OP_CALL, 0);
+  localTee(25);
+  localGet(25);
+  push(OP_F64_NE);
+  openIf();
+  abortRow();
+  endB();
+  endB();
+  emitConsumeSep();
+  brTo(dCellDone);
+  endB();
+  endB(); // end b === '.'
+
+  // Exponent part if b === 'e' || b === 'E' (must have >= 1 mantissa digit before 'e')
+  localGet(10);
+  i32Const(101);
+  push(OP_I32_EQ);
+  localGet(10);
+  i32Const(69);
+  push(OP_I32_EQ);
+  push(OP_I32_OR);
+  localGet(6);
+  localGet(14);
+  push(OP_I32_SUB);
+  localTee(22); // mantSpan = p - numStart
+  localGet(15);
+  i32Const(0);
+  push(OP_I32_GE_S);
+  push(OP_I32_SUB);
+  i32Const(0);
+  push(OP_I32_GT_S);
+  push(OP_I32_AND);
+  openIf();
+  localGet(6);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localTee(6);
+  localGet(1);
+  push(OP_I32_GE_U);
+  openIf();
+  abortRow();
+  endB();
+
+  i32Const(0);
+  localTee(17); // expNeg = 0
+  localTee(18); // expVal = 0
+  localSet(19); // expDigits = 0
+
+  localGet(6);
+  push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+  localTee(10);
+  i32Const(45);
+  push(OP_I32_EQ);
+  openIf();
+  i32Const(1);
+  localSet(17);
+  localGet(6);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(6);
+  elseB();
+  localGet(10);
+  i32Const(43);
+  push(OP_I32_EQ);
+  openIf();
+  localGet(6);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(6);
+  endB();
+  endB();
+
+  const dExpBreak = openBlock();
+  const dExpLoop = openLoop();
+  localGet(6);
+  push(OP_I32_LOAD8_U, 0x00, ...uleb(INPUT_OFFSET));
+  localTee(10);
+  i32Const(48);
+  push(OP_I32_SUB);
+  localTee(11);
+  i32Const(9);
+  push(OP_I32_LE_U);
+  openIf();
+  localGet(19);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(19);
+  localGet(18);
+  i32Const(1000);
+  push(OP_I32_LT_S);
+  openIf();
+  localGet(18);
+  i32Const(10);
+  push(OP_I32_MUL);
+  localGet(11);
+  push(OP_I32_ADD);
+  localSet(18);
+  endB();
+  localGet(6);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(6);
+  brTo(dExpLoop);
+  endB();
+  brTo(dExpBreak);
+  endB(); // end dExpLoop
+  endB(); // end dExpBreak
+
+  localGet(19);
+  push(OP_I32_EQZ);
+  emitIsSep();
+  push(OP_I32_EQZ);
+  push(OP_I32_OR);
+  openIf();
+  abortRow();
+  endB();
+
+  localGet(17);
+  openIf();
+  i32Const(0);
+  localGet(18);
+  push(OP_I32_SUB);
+  localSet(18);
+  endB();
+  localGet(18);
+  localGet(16);
+  push(OP_I32_SUB);
+  localSet(20); // netExp
+
+  localGet(22);
+  i32Const(19);
+  push(OP_I32_LE_U);
+  openIf();
+  localGet(23);
+  i64Const(0);
+  push(OP_I64_EQ);
+  openIf();
+  f64Zero();
+  localSet(25);
+  elseB();
+  localGet(23);
+  i64Const(9007199254740991n);
+  push(OP_I64_LE_U);
+  localGet(20);
+  i32Const(22);
+  push(OP_I32_ADD);
+  i32Const(44);
+  push(OP_I32_LE_U);
+  push(OP_I32_AND);
+  openIf();
+  localGet(23);
+  push(OP_F64_CONVERT_I64_S);
+  localSet(25);
+  localGet(20);
+  i32Const(0);
+  push(OP_I32_GT_S);
+  openIf();
+  localGet(25);
+  localGet(20);
+  i32Const(3);
+  push(OP_I32_SHL);
+  push(OP_F64_LOAD, 0x03, ...uleb(POW10_OFFSET));
+  push(OP_F64_MUL);
+  localSet(25);
+  elseB();
+  localGet(20);
+  i32Const(0);
+  push(OP_I32_LT_S);
+  openIf();
+  localGet(25);
+  i32Const(0);
+  localGet(20);
+  push(OP_I32_SUB);
+  i32Const(3);
+  push(OP_I32_SHL);
+  push(OP_F64_LOAD, 0x03, ...uleb(POW10_OFFSET));
+  push(OP_F64_DIV);
+  localSet(25);
+  endB();
+  endB();
+  localGet(12);
+  openIf();
+  localGet(25);
+  push(OP_F64_NEG);
+  localSet(25);
+  endB();
+  elseB();
+  localGet(13);
+  localGet(6);
+  push(OP_CALL, 0);
+  localTee(25);
+  localGet(25);
+  push(OP_F64_NE);
+  openIf();
+  abortRow();
+  endB();
+  endB();
+  endB();
+  elseB();
+  localGet(13);
+  localGet(6);
+  push(OP_CALL, 0);
+  localTee(25);
+  localGet(25);
+  push(OP_F64_NE);
+  openIf();
+  abortRow();
+  endB();
+  endB();
+  emitConsumeSep();
+  brTo(dCellDone);
+  endB(); // end exp
+
+  // Unrecognized token -> abortRow
+  abortRow();
+
+  endB(); // end dCellDone
+
+  // Store fval to colDataPtr[colIdx << 2][rowsDone << 3]
+  localGet(8);
+  i32Const(2);
+  push(OP_I32_SHL);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_DATA_PTR_OFFSET));
+  localGet(5);
+  i32Const(3);
+  push(OP_I32_SHL);
+  push(OP_I32_ADD);
+  localGet(25);
+  push(OP_F64_STORE, 0x03, 0x00);
+
+  localGet(8);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(8);
+  brTo(dColLoop);
+  endB(); // end dColLoop
+  endB(); // end dColBreak
+
+  localGet(21);
+  openIf();
+  localGet(7);
+  localSet(6); // rollback p = rowP
+  brTo(dRowBreak);
+  endB();
+
+  localGet(5);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(5);
+  brTo(dRowLoop);
+  endB(); // end dRowLoop
+  endB(); // end dRowBreak
+
+  // Store headerI32[3] = p (committed offset)
+  i32Const(12);
+  localGet(6);
+  push(OP_I32_STORE, 0x02, 0x00);
+  localGet(5);
+  push(OP_END);
+
+  return [
+    ...uleb(3), // 3 local groups
+    ...uleb(18), // locals 5..22 = 18 i32s
+    TYPE_I32,
+    ...uleb(2), // locals 23=acc, 24=swarW8
+    TYPE_I64,
+    ...uleb(1), // local 25=fval
+    TYPE_F64,
+    ...code,
+  ];
+}
+
+export function buildWasmModule(): Uint8Array {
+  const scanBody = buildScanFuncBody();
+  const packBody = buildPackChunkFuncBody();
+  const packAllF64Body = buildPackAllF64FuncBody();
+
+  // Type section:
+  //   0: (i32, i32) -> i32
+  //   1: (8 x i32) -> i32
+  //   2: (i32, i32) -> f64
+  //   3: (5 x i32) -> i32
   const typeSection = section(1, [
-    ...uleb(1), // 1 type
+    ...uleb(4),
     0x60,
     ...uleb(2),
     TYPE_I32,
     TYPE_I32,
     ...uleb(1),
     TYPE_I32,
-  ]);
-  const funcSection = section(3, [...uleb(1), ...uleb(0)]);
-  // Memory: 24 pages initial (1.5 MiB)
-  const memSection = section(5, [...uleb(1), 0x00, ...uleb(24)]);
-  const exportSection = section(7, [
+    0x60,
+    ...uleb(8),
+    TYPE_I32,
+    TYPE_I32,
+    TYPE_I32,
+    TYPE_I32,
+    TYPE_I32,
+    TYPE_I32,
+    TYPE_I32,
+    TYPE_I32,
+    ...uleb(1),
+    TYPE_I32,
+    0x60,
     ...uleb(2),
+    TYPE_I32,
+    TYPE_I32,
+    ...uleb(1),
+    TYPE_F64,
+    0x60,
+    ...uleb(5),
+    TYPE_I32,
+    TYPE_I32,
+    TYPE_I32,
+    TYPE_I32,
+    TYPE_I32,
+    ...uleb(1),
+    TYPE_I32,
+  ]);
+  const importSection = section(2, [
+    ...uleb(1),
+    ...strBytes("env"),
+    ...strBytes("parseF64Slow"),
+    0x00,
+    ...uleb(2),
+  ]);
+  const funcSection = section(3, [...uleb(3), ...uleb(0), ...uleb(1), ...uleb(3)]);
+  // Memory: initial 24 pages (1.5 MiB), max 48 pages (3.0 MiB)
+  const memSection = section(5, [...uleb(1), 0x01, ...uleb(INITIAL_PAGES), ...uleb(MAX_PAGES)]);
+  const exportSection = section(7, [
+    ...uleb(4),
     ...strBytes("memory"),
     0x02,
     ...uleb(0),
     ...strBytes("scan"),
     0x00,
-    ...uleb(0),
+    ...uleb(1),
+    ...strBytes("packChunk"),
+    0x00,
+    ...uleb(2),
+    ...strBytes("packAllF64"),
+    0x00,
+    ...uleb(3),
   ]);
-  const codeSection = section(10, [...uleb(1), ...uleb(funcBody.length), ...funcBody]);
+  const codeSection = section(10, [
+    ...uleb(3),
+    ...uleb(scanBody.length),
+    ...scanBody,
+    ...uleb(packBody.length),
+    ...packBody,
+    ...uleb(packAllF64Body.length),
+    ...packAllF64Body,
+  ]);
 
   return new Uint8Array([
-    0x00, 0x61, 0x73, 0x6d, // magic
-    0x01, 0x00, 0x00, 0x00, // version
+    0x00, 0x61, 0x73, 0x6d,
+    0x01, 0x00, 0x00, 0x00,
     ...typeSection,
+    ...importSection,
     ...funcSection,
     ...memSection,
     ...exportSection,
@@ -696,13 +3134,23 @@ if (import.meta.main) {
   if (!valid) {
     throw new Error("Generated WASM failed WebAssembly.validate!");
   }
-  const outPath = path.join(import.meta.dir, "..", "src", "wasm-simd-bytes.ts");
+  const outPath = path.join(import.meta.dir, "..", "src", "parse", "wasm-simd-bytes.ts");
   const hexArray = Array.from(bytes, (b) => b.toString()).join(",");
   const content = `// Auto-generated by scripts/gen-wasm.ts (${bytes.length} bytes). Do not edit manually.
 export const WASM_INPUT_OFFSET = ${INPUT_OFFSET};
 export const WASM_TAPE_OFFSET = ${TAPE_OFFSET};
 export const WASM_NON_ASCII_MAP_OFFSET = ${NON_ASCII_MAP_OFFSET};
 export const WASM_CHUNK_SIZE = ${CHUNK_SIZE};
+export const WASM_POW10_OFFSET = ${POW10_OFFSET};
+export const WASM_PACK_MAX_COLS = ${PACK_MAX_COLS};
+export const WASM_COL_MAP_OFFSET = ${COL_MAP_OFFSET};
+export const WASM_COL_MODE_OFFSET = ${COL_MODE_OFFSET};
+export const WASM_COL_DATA_PTR_OFFSET = ${COL_DATA_PTR_OFFSET};
+export const WASM_COL_OFFS_PTR_OFFSET = ${COL_OFFS_PTR_OFFSET};
+export const WASM_COL_STR_END_OFFSET = ${COL_STR_END_OFFSET};
+export const WASM_COL_STR_POS_OFFSET = ${COL_STR_POS_OFFSET};
+export const WASM_COL_STR_BASE_OFFSET = ${COL_STR_BASE_OFFSET};
+export const WASM_SCRATCH_OFFSET = ${SCRATCH_OFFSET};
 export const WASM_SIMD_BYTES = new Uint8Array([${hexArray}]);
 `;
   fs.writeFileSync(outPath, content, "utf8");
