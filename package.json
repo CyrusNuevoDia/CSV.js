@@ -1,6 +1,6 @@
 {
-  "name": "supacsv",
-  "version": "0.0.0",
+  "name": "comma-separated-values",
+  "version": "4.0.0",
   "description": "The simplest, fastest RFC 4180 CSV/TSV parser and encoder",
   "type": "module",
   "sideEffects": false,

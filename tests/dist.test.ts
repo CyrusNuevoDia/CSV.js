@@ -146,27 +146,33 @@ type ConsumerFixture = [
   maxGzipBytes?: number,
 ];
 
+const pkgName = (
+  JSON.parse(fs.readFileSync(path.resolve(distDir, "..", "package.json"), "utf8")) as {
+    name: string;
+  }
+).name;
+
 // The relative budgets cut the original Bun browser bundles by 30% for generic
 // parse and 35% for client parse and stringify, measured with gzip level 9.
 const consumerFixtures: ConsumerFixture[] = [
-  ["supacsv", "stringify", "rows", "encode", 7999],
-  ["supacsv", "bytes", "rows", "encode", 8499],
-  ["supacsv", "parse", "input", "scan", Math.floor(34_648 * 0.7)],
-  ["supacsv", "stream.parse", "input", "scan"],
-  ["supacsv", "stream.stringify", "rows", "encode"],
-  ["supacsv/stringify", "stringify", "rows", "encode", 7999],
-  ["supacsv/bytes", "bytes", "rows", "encode", 8499],
-  ["supacsv/parse", "parse", "input", "scan", Math.floor(34_644 * 0.7)],
-  ["supacsv/parse", "parseString", "input", "text", 9999],
-  ["supacsv/parse", "parseBytes", "input", "scan"],
-  ["supacsv/stream", "parse", "input", "scan"],
-  ["supacsv/stream", "stringify", "rows", "encode"],
-  ["supacsv/stream", "bytes", "rows", "encode"],
-  ["supacsv/client", "parse", "file", "scan", Math.floor(44_422 * 0.65)],
-  ["supacsv/client", "stringify", "rows", "encode", Math.floor(18_564 * 0.65)],
-  ["supacsv/client", "bytes", "rows", "encode"],
-  ["supacsv/client", "stream.parse", "file", "scan"],
-  ["supacsv/client", "stream.stringify", "rows", "encode"],
+  [pkgName, "stringify", "rows", "encode", 7999],
+  [pkgName, "bytes", "rows", "encode", 8499],
+  [pkgName, "parse", "input", "scan", Math.floor(34_648 * 0.7)],
+  [pkgName, "stream.parse", "input", "scan"],
+  [pkgName, "stream.stringify", "rows", "encode"],
+  [`${pkgName}/stringify`, "stringify", "rows", "encode", 7999],
+  [`${pkgName}/bytes`, "bytes", "rows", "encode", 8499],
+  [`${pkgName}/parse`, "parse", "input", "scan", Math.floor(34_644 * 0.7)],
+  [`${pkgName}/parse`, "parseString", "input", "text", 9999],
+  [`${pkgName}/parse`, "parseBytes", "input", "scan"],
+  [`${pkgName}/stream`, "parse", "input", "scan"],
+  [`${pkgName}/stream`, "stringify", "rows", "encode"],
+  [`${pkgName}/stream`, "bytes", "rows", "encode"],
+  [`${pkgName}/client`, "parse", "file", "scan", Math.floor(44_422 * 0.65)],
+  [`${pkgName}/client`, "stringify", "rows", "encode", Math.floor(18_564 * 0.65)],
+  [`${pkgName}/client`, "bytes", "rows", "encode"],
+  [`${pkgName}/client`, "stream.parse", "file", "scan"],
+  [`${pkgName}/client`, "stream.stringify", "rows", "encode"],
 ];
 
 function embeddedWASMExports(bundle: string): string[] {
@@ -199,7 +205,7 @@ describe("browser consumer bundles", () => {
       expect(outputs).toHaveLength(1);
       const bundle = await outputs[0]!.text();
       const wasmExports = embeddedWASMExports(bundle);
-      const usesClient = packageName === "supacsv/client";
+      const usesClient = packageName === `${pkgName}/client`;
 
       expect(wasmExports.includes("scan")).toBe(engine === "scan");
       expect(wasmExports.includes("encode")).toBe(engine === "encode");
@@ -216,7 +222,7 @@ describe("browser consumer bundles", () => {
       if (!usesClient || engine === "encode") {
         expect(bundle).not.toMatch(/\bgetBytes\(/);
         expect(bundle.includes(".getReader()")).toBe(
-          (namespace || packageName === "supacsv/stream") && engine === "scan"
+          (namespace || packageName === `${pkgName}/stream`) && engine === "scan"
         );
       }
       if (engine === "text") {
