@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 
 const distDir = path.resolve(import.meta.dir, "..", "dist");
 const require = createRequire(import.meta.url);
@@ -135,4 +136,98 @@ describe("dist bundle smoke tests", () => {
     }
     expect(fs.existsSync(path.join(distDir, "client.d.mts"))).toBe(true);
   });
+});
+
+type ConsumerFixture = [
+  packageName: string,
+  operation: string,
+  input: string,
+  engine: "text" | "scan" | "encode",
+  maxGzipBytes?: number,
+];
+
+// The relative budgets cut the original Bun browser bundles by 30% for generic
+// parse and 35% for client parse and stringify, measured with gzip level 9.
+const consumerFixtures: ConsumerFixture[] = [
+  ["supacsv", "stringify", "rows", "encode", 7999],
+  ["supacsv", "bytes", "rows", "encode", 8499],
+  ["supacsv", "parse", "input", "scan", Math.floor(34_648 * 0.7)],
+  ["supacsv", "stream.parse", "input", "scan"],
+  ["supacsv", "stream.stringify", "rows", "encode"],
+  ["supacsv/stringify", "stringify", "rows", "encode", 7999],
+  ["supacsv/bytes", "bytes", "rows", "encode", 8499],
+  ["supacsv/parse", "parse", "input", "scan", Math.floor(34_644 * 0.7)],
+  ["supacsv/parse", "parseString", "input", "text", 9999],
+  ["supacsv/parse", "parseBytes", "input", "scan"],
+  ["supacsv/stream", "parse", "input", "scan"],
+  ["supacsv/stream", "stringify", "rows", "encode"],
+  ["supacsv/stream", "bytes", "rows", "encode"],
+  ["supacsv/client", "parse", "file", "scan", Math.floor(44_422 * 0.65)],
+  ["supacsv/client", "stringify", "rows", "encode", Math.floor(18_564 * 0.65)],
+  ["supacsv/client", "bytes", "rows", "encode"],
+  ["supacsv/client", "stream.parse", "file", "scan"],
+  ["supacsv/client", "stream.stringify", "rows", "encode"],
+];
+
+function embeddedWASMExports(bundle: string): string[] {
+  // Match the WASM magic and version bytes, then inspect the modules directly.
+  // This catches an emitted payload even if the calls into it were removed.
+  const binaries = bundle.matchAll(
+    /\[\s*0,\s*97,\s*115,\s*109,\s*1,\s*0,\s*0,\s*0,(?:\s*\d+,)*\s*\d+\s*\]/g
+  );
+  return Array.from(binaries).flatMap(([literal]) => {
+    const bytes = Uint8Array.from(JSON.parse(literal));
+    return WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map(({ name }) => name);
+  });
+}
+
+describe("browser consumer bundles", () => {
+  for (const [packageName, operation, input, engine, maxGzipBytes] of consumerFixtures) {
+    test(`${packageName} tree-shakes a standalone ${operation} consumer`, async () => {
+      // Resolve the package's published exports from a virtual consumer entrypoint.
+      const entrypoint = path.resolve(distDir, "..", "consumer.mjs");
+      const namespace = operation.startsWith("stream.");
+      const binding = namespace ? "stream" : operation;
+      const { outputs } = await Bun.build({
+        entrypoints: [entrypoint],
+        files: {
+          [entrypoint]: `import { ${binding} } from "${packageName}";\nconsole.log(${operation}(${input}));\n`,
+        },
+        target: "browser",
+        minify: true,
+      });
+      expect(outputs).toHaveLength(1);
+      const bundle = await outputs[0]!.text();
+      const wasmExports = embeddedWASMExports(bundle);
+      const usesClient = packageName === "supacsv/client";
+
+      expect(wasmExports.includes("scan")).toBe(engine === "scan");
+      expect(wasmExports.includes("encode")).toBe(engine === "encode");
+      expect(bundle.includes("Unknown cast type:")).toBe(engine !== "encode");
+      expect(bundle.includes("Unknown encode cast type:")).toBe(engine === "encode");
+      expect(/\bnew Worker\(/.test(bundle)).toBe(usesClient);
+      expect(bundle).not.toMatch(/node:worker_threads|parallel-threads-worker\.mjs/);
+      expect(wasmExports).not.toContain("packChunk");
+      expect(wasmExports).not.toContain("packAllF64");
+      if (usesClient) {
+        expect(bundle.includes('"encode-result"')).toBe(engine === "encode");
+        if (engine === "encode") expect(bundle).not.toMatch(/["'](?:parse-result|stream-batch|slice-unsafe)["']/);
+      }
+      if (!usesClient || engine === "encode") {
+        expect(bundle).not.toMatch(/\bgetBytes\(/);
+        expect(bundle.includes(".getReader()")).toBe(
+          (namespace || packageName === "supacsv/stream") && engine === "scan"
+        );
+      }
+      if (engine === "text") {
+        expect(wasmExports).toEqual([]);
+        expect(bundle).not.toContain("WebAssembly.");
+        expect(bundle).not.toContain("s,b,cs,tl,t,ec,cur,out,cb");
+        expect(bundle).not.toMatch(/new TextDecoder\(["']latin1["']\)/);
+      }
+      if (maxGzipBytes !== undefined) {
+        expect(gzipSync(bundle, { level: 9 }).byteLength).toBeLessThanOrEqual(maxGzipBytes);
+      }
+    });
+  }
 });

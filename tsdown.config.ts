@@ -1,82 +1,67 @@
-import { defineConfig } from "tsdown";
+import { defineConfig, type UserConfig } from "tsdown";
+
+const core = {
+  index: "src/index.ts",
+  parse: "src/parse/index.ts",
+  stringify: "src/stringify.ts",
+  bytes: "src/bytes.ts",
+  stream: "src/stream.ts",
+};
+
+const common = {
+  target: "es2022",
+  fixedExtension: true,
+  clean: false,
+} satisfies UserConfig;
 
 export default defineConfig([
   {
+    ...common,
     entry: {
-      index: "src/index.ts",
-      parse: "src/parse/index.ts",
-      stringify: "src/stringify.ts",
-      bytes: "src/bytes.ts",
-      stream: "src/stream.ts",
+      ...core,
+      client: "src/client/index.ts",
+      "client-stream": "src/client/stream.ts",
+      "parallel-web": "src/parallel/web.ts",
+      "parallel-threads": "src/parallel/threads.ts",
     },
-    format: ["esm"],
+    format: "esm",
     platform: "neutral",
-    target: "es2022",
+    deps: { neverBundle: [/^node:/] },
+    // Preserve namespace imports so a downstream bundler can prune individual stream methods.
+    plugins: [{
+      name: "stream-namespace",
+      resolveId(id, importer) {
+        if (id !== "./stream") return;
+        if (importer?.endsWith("/src/client/index.ts")) return { id: "./client-stream.mjs", external: true };
+        if (importer?.endsWith("/src/index.ts")) return { id: "./stream.mjs", external: true };
+      },
+    }],
     dts: true,
     clean: true,
-    fixedExtension: true,
   },
   {
-    entry: {
-      index: "src/index.ts",
-      parse: "src/parse/index.ts",
-      stringify: "src/stringify.ts",
-      bytes: "src/bytes.ts",
-      stream: "src/stream.ts",
-    },
-    format: ["cjs"],
+    ...common,
+    entry: core,
+    format: "cjs",
     platform: "node",
-    target: "es2022",
     dts: true,
-    clean: false,
-    fixedExtension: true,
-    outputOptions: {
-      exports: "named",
-    },
+    outputOptions: { exports: "named" },
   },
+  // Consumers can copy either worker directly to the URL used by the pool.
   {
-    entry: { client: "src/client/index.ts" },
-    format: ["esm"],
-    platform: "browser",
-    target: "es2022",
-    dts: true,
-    clean: false,
-    fixedExtension: true,
-  },
-  {
+    ...common,
     entry: { "client-worker": "src/client/worker.ts" },
-    format: ["esm"],
+    format: "esm",
     platform: "browser",
-    target: "es2022",
     dts: false,
-    clean: false,
-    fixedExtension: true,
+    minify: true,
   },
   {
-    entry: { "parallel-threads": "src/parallel/threads.ts" },
-    format: ["esm"],
-    platform: "node",
-    target: "es2022",
-    dts: true,
-    clean: false,
-    fixedExtension: true,
-  },
-  {
+    ...common,
     entry: { "parallel-threads-worker": "src/parallel/threads-worker.ts" },
-    format: ["esm"],
+    format: "esm",
     platform: "node",
-    target: "es2022",
     dts: false,
-    clean: false,
-    fixedExtension: true,
-  },
-  {
-    entry: { "parallel-web": "src/parallel/web.ts" },
-    format: ["esm"],
-    platform: "browser",
-    target: "es2022",
-    dts: true,
-    clean: false,
-    fixedExtension: true,
+    minify: true,
   },
 ]);

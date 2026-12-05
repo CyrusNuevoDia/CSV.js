@@ -1,17 +1,14 @@
-import {
-  stream as parse,
-  streamEncodeBytes as bytes,
-  type ClientCSVEncodeInput,
-  type ClientCSVOptions,
-} from "./pool";
+import { streamEncodeBytes as bytes } from "./encode";
+import type { ClientCSVEncodeInput, ClientCSVOptions } from "./types";
 
-export { parse, bytes };
+export { stream as parse } from "./parse";
+export { bytes };
 
 export async function* stringify(
   data: ClientCSVEncodeInput,
   options?: ClientCSVOptions
 ): AsyncIterableIterator<string> {
-  const decoder = new TextDecoder("utf-8");
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   for await (const chunk of bytes(data, options)) {
     const text = decoder.decode(chunk, { stream: true });
     if (text.length > 0) yield text;

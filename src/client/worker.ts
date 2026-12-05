@@ -1,9 +1,16 @@
+import { escapeQuotes, escapeTemplateText, encodeHeaderRow } from "../encode-fields";
 import { parse } from "../parse/index";
 import { parse as streamParse } from "../stream";
 import { CAST_LEAD, DEFAULT_DESERIALIZE, parseBooleanFromBytes, parseNumberFromString } from "../parse/cast";
 import { detectCellDelimiterBytes, detectLineDelimiterBytes } from "../parse/detect";
 import { parseBytesJS } from "../parse/bytes";
-import { getWASMSIMDScanner, WASM_CHUNK_SIZE, WASM_CROSSOVER_BYTES, WASM_INPUT_OFFSET } from "../parse/wasm-simd";
+import {
+  getWASMSIMDScanner,
+  WASM_CHUNK_SIZE,
+  WASM_CROSSOVER_BYTES,
+  WASM_INPUT_OFFSET,
+  type WASMSIMDScanner,
+} from "../parse/wasm-simd";
 import {
   createColumnarEncodeSession,
   createEncodeSession,
@@ -61,7 +68,7 @@ export type EncodePayload =
     }
   | {
       type: "encode-flat";
-      numCols: readonly Float64Array[];
+      numCols: readonly (Float64Array | readonly unknown[])[];
       cells: readonly unknown[];
       colMap?: readonly number[];
       stride?: number;
@@ -363,8 +370,21 @@ function decodeUTF8CellFast(bytes: Uint8Array, start: number, end: number): stri
   }
   return out;
 }
-const asciiDecoder = new TextDecoder("ascii");
-const latin1Decoder = new TextDecoder("latin1");
+
+// Non-ASCII cells travel separately in SpanBatch.other. Keep the shared text
+// one byte per character, including in blocks that mix ASCII and UTF-8.
+function decodeSpanText(scanner: WASMSIMDScanner, length: number): string {
+  const { memoryU32, memoryU8, nonAsciiMap } = scanner;
+  for (let offset = 0; offset < length; offset += 64) {
+    if (nonAsciiMap[offset >>> 6] === 0) continue;
+    const first = (WASM_INPUT_OFFSET + offset) >>> 2;
+    for (let word = first; word < first + 16; word++) {
+      memoryU32[word] = memoryU32[word]! & 0x7f7f7f7f;
+    }
+  }
+  return utf8LossyDecoder.decode(memoryU8.subarray(WASM_INPUT_OFFSET, WASM_INPUT_OFFSET + length));
+}
+
 const preloadBuffers = new Map<number, Promise<Uint8Array>>();
 const HEAD_SAMPLE_BYTES = 64 * 1024;
 const BOUNDARY_PROBE_BYTES = 4096;
@@ -641,90 +661,6 @@ function peelStreamHeader(bytes: Uint8Array, coreOptions: CSVOptions, totalSize:
   };
 }
 
-function findQuotedChunkEnd(
-  bytes: Uint8Array,
-  chunkStart: number,
-  chunkLen: number,
-  totalLen: number,
-  tapeU32: Uint32Array,
-  eventCount: number
-): { endEv: number; completeEnd: number } {
-  let endEv = -1;
-  let completeEnd = -1;
-  let state = 0;
-  let cellStart = 0;
-  let skipLocal = -1;
-  for (let k = 0; k < eventCount; k++) {
-    const ev = tapeU32[k]!;
-    const lp = ev >>> 2;
-    if (lp === skipLocal) {
-      skipLocal = -1;
-      continue;
-    }
-    const kind = ev & 3;
-    if (state === 1) {
-      if (kind === 3) {
-        if (chunkStart + lp + 1 < totalLen && bytes[chunkStart + lp + 1] === 34) {
-          skipLocal = lp + 1;
-        } else {
-          state = 2;
-        }
-      }
-      continue;
-    }
-    if (kind === 3) {
-      if (state === 0 && lp === cellStart) state = 1;
-      continue;
-    }
-    if (kind === 0) {
-      state = 0;
-      cellStart = lp + 1;
-      continue;
-    }
-    if (kind === 2 && lp + 1 === chunkLen && chunkStart + lp + 1 < totalLen && bytes[chunkStart + lp + 1] === 10) {
-      break;
-    }
-    let nextStart = lp + 1;
-    let useEv = k + 1;
-    if (kind === 2 && chunkStart + lp + 1 < totalLen && bytes[chunkStart + lp + 1] === 10) {
-      skipLocal = lp + 1;
-      nextStart = lp + 2;
-      if (k + 1 < eventCount) useEv = k + 2;
-    }
-    state = 0;
-    cellStart = nextStart;
-    endEv = useEv;
-    completeEnd = chunkStart + nextStart;
-  }
-  return { endEv, completeEnd };
-}
-
-function findUnquotedChunkEnd(
-  bytes: Uint8Array,
-  chunkStart: number,
-  chunkLen: number,
-  totalLen: number,
-  tapeU32: Uint32Array,
-  eventCount: number
-): { endEv: number; completeEnd: number } {
-  for (let k = eventCount - 1; k >= 0; k--) {
-    const ev = tapeU32[k]!;
-    const kind = ev & 3;
-    if (kind === 0 || kind === 3) continue;
-    const lp = ev >>> 2;
-    const absPos = chunkStart + lp;
-    if (kind === 2 && lp + 1 === chunkLen && absPos + 1 < totalLen && bytes[absPos + 1] === 10) {
-      continue;
-    }
-    if (kind === 2 && absPos + 1 < totalLen && bytes[absPos + 1] === 10) {
-      const endEv = k + 1 < eventCount ? k + 2 : k + 1;
-      return { endEv, completeEnd: absPos + 2 };
-    }
-    return { endEv: k + 1, completeEnd: absPos + 1 };
-  }
-  return { endEv: -1, completeEnd: -1 };
-}
-
 async function streamBytesWithWASM(
   id: number,
   bytes: Uint8Array,
@@ -739,7 +675,6 @@ async function streamBytesWithWASM(
 
   const totalLen = bytes.length;
   const { memoryU8, headerI32, tapeU32, nonAsciiMap } = scanner;
-  let spansBuf = new Uint32Array(32768);
   let numsBuf = new Float64Array(8192);
   let expectedWidth = rowWidth ?? 0;
   let rowIndex = 0;
@@ -755,31 +690,14 @@ async function streamBytesWithWASM(
     const chunkLen = remaining > WASM_CHUNK_SIZE ? WASM_CHUNK_SIZE : remaining;
     const isLastChunk = chunkStart + chunkLen === totalLen;
 
-    memoryU8.set(bytes.subarray(chunkStart, chunkStart + chunkLen), WASM_INPUT_OFFSET);
+    const chunk = bytes.subarray(chunkStart, chunkStart + chunkLen);
+    memoryU8.set(chunk, WASM_INPUT_OFFSET);
     const eventCount = scanner.scan(chunkLen, delimCode);
     const hasNonAscii = headerI32[0]! !== 0;
     const hasQuotes = headerI32[1]! !== 0;
 
-    let endEv = eventCount;
-    let completeEnd = totalLen;
-    if (!isLastChunk) {
-      const boundary = hasQuotes
-        ? findQuotedChunkEnd(bytes, chunkStart, chunkLen, totalLen, tapeU32, eventCount)
-        : findUnquotedChunkEnd(bytes, chunkStart, chunkLen, totalLen, tapeU32, eventCount);
-      if (boundary.completeEnd <= chunkStart) {
-        return { done: false, fallbackOffset: chunkStart, rowIndex };
-      }
-      endEv = boundary.endEv;
-      completeEnd = boundary.completeEnd;
-    }
-
-    const needed = endEv + 2;
-    if (spansBuf.length < needed) {
-      spansBuf = new Uint32Array(Math.max(spansBuf.length * 2, needed));
-    }
-
-    const strLen = completeEnd - chunkStart;
-    const chunkStr = (hasNonAscii ? latin1Decoder : asciiDecoder).decode(bytes.subarray(chunkStart, completeEnd));
+    const spansBuf = new Uint32Array(eventCount + 1);
+    const chunkStr = hasNonAscii ? decodeSpanText(scanner, chunkLen) : utf8LossyDecoder.decode(chunk);
     const other: unknown[] = [];
     let numMask = 0;
     let boolMask = 0;
@@ -898,25 +816,8 @@ async function streamBytesWithWASM(
     };
 
     const finishRow = (nextAbs: number): boolean => {
-      if (expectedWidth === 0) {
-        if (col === 0 || col > 32) {
-          other.length = rowOtherStart;
-          numSp = rowNumStart;
-          numMask = rowNumMask;
-          boolMask = rowBoolMask;
-          otherMask = rowOtherMask;
-          sp = rowSpStart;
-          raggedAtAbs = rowStartAbs;
-          return false;
-        }
-        expectedWidth = col;
-      } else if (col !== expectedWidth) {
-        other.length = rowOtherStart;
-        numSp = rowNumStart;
-        numMask = rowNumMask;
-        boolMask = rowBoolMask;
-        otherMask = rowOtherMask;
-        sp = rowSpStart;
+      if (expectedWidth === 0 && col <= 32) expectedWidth = col;
+      if (col === 0 || col !== expectedWidth) {
         raggedAtAbs = rowStartAbs;
         return false;
       }
@@ -933,7 +834,7 @@ async function streamBytesWithWASM(
     };
 
     if (!hasQuotes) {
-      for (let k = 0; k < endEv; k++) {
+      for (let k = 0; k < eventCount; k++) {
         const ev = tapeU32[k]!;
         const lp = ev >>> 2;
         const absPos = chunkStart + lp;
@@ -964,7 +865,7 @@ async function streamBytesWithWASM(
         if (!finishRow(chunkStart + nextLocal)) break;
       }
     } else {
-      for (let k = 0; k < endEv; k++) {
+      for (let k = 0; k < eventCount; k++) {
         const ev = tapeU32[k]!;
         const lp = ev >>> 2;
         const absPos = chunkStart + lp;
@@ -1027,24 +928,36 @@ async function streamBytesWithWASM(
 
     if (raggedAtAbs < 0 && isLastChunk) {
       if (state === 1) {
-        contentEnd = strLen;
-        tailStart = strLen;
-        pushQuotedCell(strLen);
+        contentEnd = chunkLen;
+        tailStart = chunkLen;
+        pushQuotedCell(chunkLen);
         col++;
         finishRow(totalLen);
       } else if (state === 2) {
-        pushQuotedCell(strLen);
+        pushQuotedCell(chunkLen);
         col++;
         finishRow(totalLen);
-      } else if (localCellStart < strLen || col > 0) {
-        pushUnquotedCell(localCellStart, strLen);
+      } else if (localCellStart < chunkLen || col > 0) {
+        pushUnquotedCell(localCellStart, chunkLen);
         col++;
         finishRow(totalLen);
       }
     }
 
+    if (!isLastChunk || raggedAtAbs >= 0) {
+      // Only publish complete records. The next scan starts at the unfinished
+      // row, so its quotes and UTF-8 sequences have their original context.
+      if (rowStartAbs === chunkStart) return { done: false, fallbackOffset: chunkStart, rowIndex };
+      sp = rowSpStart;
+      numSp = rowNumStart;
+      other.length = rowOtherStart;
+      numMask = rowNumMask;
+      boolMask = rowBoolMask;
+      otherMask = rowOtherMask;
+    }
+
     if (batchRows > 0) {
-      const spans = spansBuf.slice(0, sp);
+      const spans = sp * 2 < spansBuf.length ? spansBuf.slice(0, sp) : spansBuf.subarray(0, sp);
       const transfer: Transferable[] = [spans.buffer];
       let nums: Float64Array | undefined;
       if (numSp > 0) {
@@ -1075,7 +988,7 @@ async function streamBytesWithWASM(
     if (raggedAtAbs >= 0) {
       return { done: false, fallbackOffset: raggedAtAbs, rowIndex };
     }
-    chunkStart = completeEnd;
+    chunkStart = isLastChunk ? totalLen : rowStartAbs;
   }
 
   return { done: true, fallbackOffset: -1, rowIndex };
@@ -1359,40 +1272,8 @@ function unpackEncodeColumn(column: EncodeColumnSlice): Float64Array | readonly 
 
 const utf8Encoder = new TextEncoder();
 
-function escapeQuotesWorker(str: string): string {
-  const first = str.indexOf('"');
-  if (first === -1) return str;
-  const second = str.indexOf('"', first + 1);
-  if (second === -1) return str.slice(0, first + 1) + str.slice(first);
-  if (str.indexOf('"', second + 1) === -1) {
-    return str.slice(0, first + 1) + str.slice(first, second + 1) + str.slice(second);
-  }
-  return str.replace(/"/g, '""');
-}
-
-function escapeTemplateWorker(s: string): string {
-  return s
-    .replace(/\\/g, "\\\\")
-    .replace(/`/g, "\\`")
-    .replace(/\$/g, "\\$")
-    .replace(/\r/g, "\\r")
-    .replace(/\n/g, "\\n")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
-}
-
-function encodeHeaderWorker(headers: readonly string[], delim: string): string {
-  if (headers.length === 0) return "";
-  const boundary = '"' + delim + '"';
-  let line = '"' + escapeQuotesWorker(String(headers[0]!));
-  for (let i = 1; i < headers.length; i++) {
-    line += boundary + escapeQuotesWorker(String(headers[i]!));
-  }
-  return line + '"';
-}
-
 type FlatEncodeBatchFn = (
-  numCols: readonly Float64Array[],
+  numCols: readonly (Float64Array | readonly unknown[])[],
   cells: readonly unknown[],
   rowCount: number,
   hdr: string,
@@ -1431,7 +1312,7 @@ function buildBatchRowParts(
   count: number,
   getExpr: (i: number) => string
 ): { vars: string[]; guards: string[]; fast: string; slow: string } {
-  const dLit = escapeTemplateWorker(delim);
+  const dLit = escapeTemplateText(delim);
   const vars = new Array<string>(count);
   const guards: string[] = [];
   const fast = new Array<string>(count);
@@ -1558,26 +1439,31 @@ function handleEncode(msg: Extract<ClientToWorkerMessage, EncodePayload>): void 
       if (resolved.header) {
         const fields = Array.isArray(resolved.header) ? resolved.header : (keys ?? []);
         if (fields.length > 0 || Array.isArray(resolved.header)) {
-          hdr = encodeHeaderWorker(fields, resolved.cellDelimiter);
+          hdr = encodeHeaderRow(fields, resolved.cellDelimiter);
           hasHdr = true;
         }
       }
-      const flatFn =
-        msg.type === "encode-flat" &&
-        !Array.isArray(resolved.cast) &&
-        colMap !== undefined &&
-        stride !== undefined &&
-        tags !== undefined
-          ? getFlatEncodeBatchFn(stride, colMap, tags, resolved.cellDelimiter, resolved.lineDelimiter)
-          : undefined;
-      const colFn =
-        msg.type === "encode-columnar" && tags !== undefined && !Array.isArray(resolved.cast)
-          ? getColEncodeBatchFn(msg.columns.length, tags, resolved.cellDelimiter, resolved.lineDelimiter)
-          : undefined;
-      cfg = { resolved, keys, colMap, stride, tags, hdr, hasHdr, flatFn, colFn };
+      cfg = { resolved, keys, colMap, stride, tags, hdr, hasHdr };
       if (msg.configId !== undefined) {
         if (encodeConfigs.size >= 32) encodeConfigs.delete(encodeConfigs.keys().next().value!);
         encodeConfigs.set(msg.configId, cfg);
+      }
+    }
+
+    // Specialize for the actual transferred vectors. A projected column can
+    // promote from Float64Array to a mixed array without changing its slot.
+    if (cfg.tags && msg.type !== "encode") {
+      const vectors = msg.type === "encode-flat" ? msg.numCols : msg.columns;
+      let tags = cfg.tags;
+      for (let c = 0; c < tags.length; c++) {
+        const vector = vectors[cfg.colMap?.[c] ?? c];
+        const tag = tags[c]!;
+        const next = vector instanceof Float64Array ? "f" : tag === "f" ? "x" : tag;
+        if (next !== tag) tags = tags.slice(0, c) + next + tags.slice(c + 1);
+      }
+      if (tags !== cfg.tags) {
+        cfg.tags = tags;
+        cfg.flatFn = cfg.colFn = undefined;
       }
     }
 
@@ -1587,11 +1473,11 @@ function handleEncode(msg: Extract<ClientToWorkerMessage, EncodePayload>): void 
     if (msg.type === "encode-flat" && !Array.isArray(resolved.cast)) {
       const colMap = msg.colMap ?? cfg.colMap!;
       const stride = msg.stride ?? cfg.stride!;
-      const tags = msg.tags ?? cfg.tags!;
+      const tags = cfg.tags!;
       const fn =
         cfg.flatFn !== undefined
           ? cfg.flatFn
-          : getFlatEncodeBatchFn(stride, colMap, tags, resolved.cellDelimiter, resolved.lineDelimiter);
+          : (cfg.flatFn = getFlatEncodeBatchFn(stride, colMap, tags, resolved.cellDelimiter, resolved.lineDelimiter));
       if (fn !== null) {
         text = fn(
           msg.numCols,
@@ -1599,7 +1485,7 @@ function handleEncode(msg: Extract<ClientToWorkerMessage, EncodePayload>): void 
           msg.rowCount,
           msg.omitHeader ? "" : cfg.hdr,
           msg.omitHeader ? false : cfg.hasHdr,
-          escapeQuotesWorker
+          escapeQuotes
         );
       } else {
         // Fallback when JIT is disabled by CSP: reconstruct columns for core encoder.
@@ -1630,12 +1516,12 @@ function handleEncode(msg: Extract<ClientToWorkerMessage, EncodePayload>): void 
       const fn =
         cfg.colFn !== undefined
           ? cfg.colFn
-          : getColEncodeBatchFn(
+          : (cfg.colFn = getColEncodeBatchFn(
               msg.columns.length,
-              (msg.tags ?? cfg.tags)!,
+              cfg.tags!,
               resolved.cellDelimiter,
               resolved.lineDelimiter
-            );
+            ));
       if (fn !== null) {
         const cols = msg.columns.map(unpackEncodeColumn);
         text = fn(
@@ -1643,7 +1529,7 @@ function handleEncode(msg: Extract<ClientToWorkerMessage, EncodePayload>): void 
           msg.rowCount,
           msg.omitHeader ? "" : cfg.hdr,
           msg.omitHeader ? false : cfg.hasHdr,
-          escapeQuotesWorker
+          escapeQuotes
         );
       }
     }

@@ -1293,6 +1293,14 @@ describe("client worker encode byte parity", () => {
     }
   });
 
+  test("preserves a leading BOM from a primitive cell on the string and stream worker paths", async () => {
+    const rows = Array.from({ length: 4200 }, (_, i) => [i ? "plain" : "\ufefffirst"]);
+    const options = { header: false, cast: ["primitive"] as const, worker: true as const, workerUrl: WORKER_URL };
+    const expected = CSV.stringify(rows, options);
+    expect(await stringify(rows, options)).toBe(expected);
+    expect((await Array.fromAsync(stream.stringify(rows, options))).join("")).toBe(expected);
+  });
+
   test("keeps surrogate pairs intact across UTF-8 chunk boundaries", async () => {
     const rows = Array.from({ length: 4300 }, () => ["\udc00x\ud800"]);
     const columns = { text: rows.map(row => row[0]!) };
@@ -1573,6 +1581,32 @@ describe("bundled worker fast-path parity regressions", () => {
     }
   });
 
+  test("worker TSV batches resume at a split CRLF and replay a partial quoted record once", async () => {
+    const url = new URL("../dist/client.mjs", import.meta.url);
+    const client: typeof import("../src/client") = await import(url.href);
+    const options = { header: false, cast: true, delimiter: "\t", newline: "\r\n", worker: true } as const;
+    const block = 256 * 1024;
+    const line = `7\tfalse\t"東京"\t${"v".repeat(1024)}\r\n`;
+    // Place CR at the last byte of the first block. In the next block, put a
+    // numeric, a boolean and an escaped string before an unfinished field.
+    const first = "1\ttrue\tx\t";
+    const pad = first + "p".repeat(block - first.length - 1) + "\r\n";
+    const prefix = '2\tfalse\t"a""b"\t"';
+    const second = "3\ttrue\tx\tcomplete\r\n" + prefix + "q".repeat(block - prefix.length - 12) + '\nend"\r\n';
+    const text = pad + second + line.repeat(3200) + "8\tlast";
+    const expected = CSV.parse(text, options);
+    const rows: unknown[] = [];
+    try {
+      await client.stream.parse(new Blob([text]), options, (row, index) => {
+        expect(index).toBe(rows.length);
+        rows.push(row);
+      });
+      expect(rows).toEqual(expected);
+    } finally {
+      client.terminateWorker();
+    }
+  });
+
   test("bundled encode configId cache handles late non-numeric demotion and sequential option switches", async () => {
     const url = new URL("../dist/client.mjs", import.meta.url);
     const client: typeof import("../src/client") = await import(url.href);
@@ -1588,6 +1622,9 @@ describe("bundled worker fast-path parity regressions", () => {
       expect(await client.bytes(rows, opts1)).toEqual(
         new TextEncoder().encode(CSV.stringify(rows, opts1))
       );
+
+      const chunks = await Array.fromAsync(client.stream.bytes(rows, opts1));
+      expect(Buffer.concat(chunks)).toEqual(Buffer.from(CSV.stringify(rows, opts1)));
 
       // Reuse warm worker pool immediately with different delimiters and explicit headers (must not read stale configId)
       const opts2 = { header: ["label", "elev", "id"], delimiter: "\t", newline: "\r\n" };
