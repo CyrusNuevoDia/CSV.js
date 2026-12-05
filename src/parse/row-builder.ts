@@ -1,8 +1,9 @@
 import { COL_BOOL, COL_NUM } from "./cast";
 
+const IS_BUN = typeof (globalThis as Record<string, unknown>).Bun !== "undefined";
 // On JSC (Bun), String.prototype.substring with known non-negative bounds beats .slice;
 // on V8 (Node), .slice avoids substring's start > end swap check.
-const STR_SLICE = typeof (globalThis as Record<string, unknown>).Bun !== "undefined" ? "substring" : "slice";
+const STR_SLICE = IS_BUN ? "substring" : "slice";
 
 export type ObjectRowBuilder = (values: readonly unknown[]) => Record<string, unknown>;
 
@@ -80,6 +81,7 @@ export function findNextQuoteEvent(t: Uint32Array, k: number, end: number): numb
 export interface CompiledWASMRowChunkReader {
   fn: WASMRowCastChunkReader;
   needsStr: boolean;
+  tagged?: boolean;
 }
 
 let cachedCanUseJIT: boolean | null = null;
@@ -232,18 +234,14 @@ export function createObjectRowBuilder(
  * and decoded ASCII chunkStr into monomorphic row objects (zero scratch array, 1 call/chunk).
  */
 export function createWASMUnquotedRawChunkReader(
-  headers: readonly string[],
+  shape: readonly string[] | number,
   materialized: boolean = true
 ): WASMUnquotedRawChunkReader | null {
-  return createWASMRawReader(headers, materialized, false, false);
+  return createWASMRawReader(shape, materialized, false, false);
 }
 
-function emitWASMRowHead(len: number, materialized: boolean): string[] {
-  const lines = ["let k=cur[0],p0=cur[1],ri=cur[2];", `const lim=ec-${len};`];
-  if (materialized) {
-    lines.push(`let oi=out.length;{const maxR=((ec-k)/${len})|0;if(maxR>0)out.length=oi+maxR;}`);
-  }
-  return lines;
+function emitWASMRowHead(len: number): string[] {
+  return ["let k=cur[0],p0=cur[1],ri=cur[2];", `const lim=ec-${len};`];
 }
 
 function emitUnquotedRowScan(lines: string[], len: number, needed?: Uint8Array): void {
@@ -272,10 +270,9 @@ function finishWASMRow(
   lines: string[], width: number, shape: readonly string[] | number, fields: string[],
   materialized: boolean, quoted: boolean
 ): string {
-  lines.push(`const row=${rowLiteral(shape, fields)};`, materialized ? "out[oi++]=row;" : "cb(row,ri++);");
+  lines.push(`const row=${rowLiteral(shape, fields)};`, materialized ? "out.push(row);" : "cb(row,ri++);");
   if (quoted) emitSimpleQuotedRowAdvance(lines, width);
   else emitUnquotedRowAdvance(lines, width);
-  if (materialized) lines.push("out.length=oi;");
   lines.push("cur[0]=k;cur[1]=p0;cur[2]=ri;");
   return lines.join("");
 }
@@ -758,7 +755,7 @@ function createWASMRawReader(
   const cached = cache.get(key);
   if (cached !== undefined) return cached;
 
-  const lines = emitWASMRowHead(len, materialized);
+  const lines = emitWASMRowHead(len);
   if (quoted) emitSimpleQuotedRowScan(lines, len, null, false);
   else emitUnquotedRowScan(lines, len);
   const props = new Array<string>(len);
@@ -786,42 +783,44 @@ export function createWASMQuotedCastChunkReader(
   shape: readonly string[] | number,
   colKinds: Int32Array,
   materialized: boolean,
-  utf8: boolean = false
+  utf8: boolean = false,
+  allowTagged: boolean = !materialized
 ): CompiledWASMRowChunkReader | null {
-  return createWASMCastReader(shape, colKinds, materialized, true, utf8);
+  return createWASMCastReader(shape, colKinds, materialized, true, utf8, allowTagged);
 }
 
 function createWASMCastReader(
   shape: readonly string[] | number, colKinds: Int32Array,
-  materialized: boolean, quoted: boolean, utf8: boolean
+  materialized: boolean, quoted: boolean, utf8: boolean, allowTagged: boolean = false
 ): CompiledWASMRowChunkReader | null {
   const len = typeof shape === "number" ? shape : shape.length;
   if (len === 0 || len > 128 || (typeof shape !== "number" && hasProtoHeader(shape)) || !canUseJIT()) {
     return null;
   }
 
-  const tagged = quoted && !materialized && !utf8;
-  const cache = quoted ? wasmQuotedCastChunkCache : wasmCastChunkCache;
-  const key = `${materialized}|${utf8}|${rowCastCacheKey(shape, colKinds)}`;
-  const cached = cache.get(key);
-  if (cached !== undefined) return cached;
-
-  let needsStr = tagged;
+  let needsStr = false;
   let numCols = 0;
   for (let i = 0; i < len; i++) {
     const ck = i < colKinds.length ? colKinds[i]! : 0;
     if (ck === COL_NUM) numCols++;
     else if (ck !== COL_BOOL) needsStr = true;
   }
+  const useTagged = quoted && !utf8 && allowTagged && (!materialized || (!IS_BUN && numCols * 2 < len));
+  if (useTagged) needsStr = true;
+  const cache = quoted ? wasmQuotedCastChunkCache : wasmCastChunkCache;
+  const key = `${materialized}|${utf8}|${useTagged ? 1 : 0}|${rowCastCacheKey(shape, colKinds)}`;
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+
   const inlineNum = numCols <= 8;
 
-  const lines = emitWASMRowHead(len, materialized);
-  if (quoted) emitSimpleQuotedRowScan(lines, len, tagged ? null : colKinds, !tagged, tagged);
+  const lines = emitWASMRowHead(len);
+  if (quoted) emitSimpleQuotedRowScan(lines, len, useTagged ? null : colKinds, !useTagged, useTagged);
   else emitUnquotedRowScan(lines, len);
 
   const props = new Array<string>(len);
   for (let i = 0; i < len; i++) {
-    if (tagged) {
+    if (useTagged) {
       const slice = `s.${STR_SLICE}(s${i},d${i})`;
       props[i] = `tag${i}===-1?${slice}:tag${i}>=0?tag${i}:lc(b,s,cs,s${i},d${i})`;
       continue;
@@ -840,7 +839,7 @@ function createWASMCastReader(
   try {
     const args = WASM_ROW_ARGS + WASM_CAST_PARAMS + (quoted ? ",fq" : "") + (utf8 ? ",na,du" : "");
     const fn = new Function(args, body) as WASMRowCastChunkReader;
-    const entry = { fn, needsStr };
+    const entry: CompiledWASMRowChunkReader = { fn, needsStr, tagged: useTagged };
     cachePut(cache, key, entry);
     return entry;
   } catch {
@@ -879,7 +878,7 @@ export function createWASMProjectedRowChunkReader(
   const cached = wasmProjRowChunkCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
-  const lines = emitWASMRowHead(inputColCount, materialized);
+  const lines = emitWASMRowHead(inputColCount);
   const neededSrc = new Uint8Array(inputColCount);
   let needsStr = false;
   for (let j = 0; j < outLen; j++) {
