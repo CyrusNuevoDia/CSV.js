@@ -1,3 +1,5 @@
+import { BooleanColumn } from "../parallel/boolean-column";
+import { StringColumn } from "../parallel/string-column";
 import { parse as coreParse } from "../parse/index";
 import { parse as coreStreamParse } from "../stream";
 import { DEFAULT_DESERIALIZE } from "../parse/cast";
@@ -56,6 +58,7 @@ export interface ClientCSVEncodeProgress {
 
 export interface ClientCSVOptions extends CSVOptions {
   worker?: "auto" | boolean | number;
+  packed?: boolean;
   idleTimeoutMs?: number;
   signal?: AbortSignal;
   workerUrl?: string | URL;
@@ -226,6 +229,7 @@ function extractCoreOptions(options?: ClientCSVOptions): CSVOptions {
   for (const [key, value] of Object.entries(options)) {
     if (
       key === "worker" ||
+      key === "packed" ||
       key === "idleTimeoutMs" ||
       key === "signal" ||
       key === "workerUrl" ||
@@ -772,10 +776,110 @@ async function mergeColumnarResults(
       }
       offset += count;
     }
+    // Keep cross-slice mixed primitive columns strictly column-typed as string[]
+    if (!(out instanceof Float64Array) && total > 0) {
+      let hasStr = false;
+      let hasNum = false;
+      let hasBool = false;
+      let hasOther = false;
+      for (let i = 0; i < total; i++) {
+        const t = typeof out[i];
+        if (t === "string") hasStr = true;
+        else if (t === "number") hasNum = true;
+        else if (t === "boolean") hasBool = true;
+        else if (t !== "undefined") {
+          hasOther = true;
+          break;
+        }
+      }
+      if (!hasOther && (hasNum || (hasStr && hasBool))) {
+        for (let i = 0; i < total; i++) {
+          const v = out[i];
+          if (v !== undefined && typeof v !== "string") out[i] = String(v);
+        }
+      }
+    }
     columns[c] = out;
   }
   // fromEntries also defines "__proto__" as an ordinary own property.
   return keys ? Object.fromEntries(keys.map((key, c) => [key, columns[c]!])) : columns;
+}
+
+function packStringArray(arr: readonly string[]): StringColumn {
+  const len = arr.length;
+  const offsets = new Uint32Array(len + 1);
+  let totalBytes = 0;
+  for (let i = 0; i < len; i++) {
+    const s = arr[i];
+    if (s) totalBytes += s.length * 3;
+  }
+  const encodedParts: Uint8Array[] = [];
+  let buf = new Uint8Array(Math.min(totalBytes || 16, 4 * 1024 * 1024));
+  let pos = 0;
+  for (let i = 0; i < len; i++) {
+    const s = arr[i] ?? "";
+    const bytes = mainThreadUtf8Encoder.encode(s);
+    if (pos + bytes.byteLength > buf.length) {
+      const next = new Uint8Array(Math.max(buf.length * 2, pos + bytes.byteLength));
+      next.set(buf.subarray(0, pos), 0);
+      buf = next;
+    }
+    buf.set(bytes, pos);
+    pos += bytes.byteLength;
+    offsets[i + 1] = pos;
+  }
+  void encodedParts;
+  return new StringColumn([{ data: buf.subarray(0, pos), offsets, startRow: 0, length: len }]);
+}
+
+function packBooleanArray(arr: readonly boolean[]): BooleanColumn {
+  const len = arr.length;
+  const bits = new Uint8Array((len + 7) >>> 3);
+  for (let i = 0; i < len; i++) {
+    if (arr[i]) bits[i >>> 3]! |= 1 << (i & 7);
+  }
+  return new BooleanColumn([{ bits, startRow: 0, length: len }]);
+}
+
+function maybePackColumnarStrings<T>(result: T, options?: ClientCSVOptions): T {
+  if (options?.layout !== "columns" || !options?.packed) return result;
+  const convert = (col: unknown): unknown => {
+    if (!Array.isArray(col) || col.length === 0) return col;
+    const first = col[0];
+    if (typeof first === "string") {
+      for (let i = 1; i < col.length; i++) {
+        if (typeof col[i] !== "string") return col;
+      }
+      return packStringArray(col as string[]);
+    }
+    if (typeof first === "boolean") {
+      for (let i = 1; i < col.length; i++) {
+        if (typeof col[i] !== "boolean") return col;
+      }
+      return packBooleanArray(col as boolean[]);
+    }
+    return col;
+  };
+  if (Array.isArray(result)) {
+    return result.map(convert) as unknown as T;
+  }
+  if (result && typeof result === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(result as Record<string, unknown>)) {
+      if (k === "__proto__") {
+        Object.defineProperty(out, "__proto__", {
+          value: convert(v),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        out[k] = convert(v);
+      }
+    }
+    return out as T;
+  }
+  return result;
 }
 
 function prepareWorkerPayload(
@@ -1257,7 +1361,10 @@ export async function parse<T = any>(
   const coreOptions = extractCoreOptions(options);
 
   if (!routing.useWorker) {
-    return parseOnMainThread<T>(input, coreOptions, signal);
+    return maybePackColumnarStrings(
+      await parseOnMainThread<T>(input, coreOptions, signal),
+      options
+    );
   }
 
   const idleTimeoutMs = options?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
@@ -1291,7 +1398,9 @@ export async function parse<T = any>(
       const workers = getParseWorkers(workerUrl, idleTimeoutMs, count);
       if (columnar) {
         const columns = await parseColumnsInWorkerPool(workers, input, plan, signal);
-        if (columns !== SLICE_UNSAFE_SENTINEL) return columns as T[];
+        if (columns !== SLICE_UNSAFE_SENTINEL) {
+          return maybePackColumnarStrings(columns as T[], options);
+        }
       } else {
         const rows: T[] = [];
         for await (const batch of streamInWorkerPool<T>(workers, input, plan, workerUrl, idleTimeoutMs, signal)) {
@@ -1302,10 +1411,16 @@ export async function parse<T = any>(
     }
     const worker = getParseWorkers(workerUrl, idleTimeoutMs, 1)[0]!;
     const { payload, transfer } = prepareWorkerPayload(input, signal);
-    return await parseInWorker<T>(worker, payload, transfer, coreOptions, signal);
+    return maybePackColumnarStrings(
+      await parseInWorker<T>(worker, payload, transfer, coreOptions, signal),
+      options
+    );
   } catch (error) {
     if (routing.strict || !(error instanceof WorkerStartupError)) throw error;
-    return parseOnMainThread<T>(input, coreOptions, signal);
+    return maybePackColumnarStrings(
+      await parseOnMainThread<T>(input, coreOptions, signal),
+      options
+    );
   }
 }
 

@@ -10,4 +10,6 @@ export {
   type ClientCSVEncodeProgress,
   type ClientCSVOptions,
 } from "./pool";
+export { BooleanColumn } from "../parallel/boolean-column";
+export { StringColumn } from "../parallel/string-column";
 export * from "../types";

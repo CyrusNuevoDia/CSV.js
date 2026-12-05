@@ -63,6 +63,28 @@
         "types": "./dist/client.d.mts",
         "default": "./dist/client.mjs"
       }
+    },
+    "./parallel": {
+      "browser": {
+        "types": "./dist/parallel-web.d.mts",
+        "default": "./dist/parallel-web.mjs"
+      },
+      "import": {
+        "types": "./dist/parallel-threads.d.mts",
+        "default": "./dist/parallel-threads.mjs"
+      }
+    },
+    "./parallel/threads": {
+      "import": {
+        "types": "./dist/parallel-threads.d.mts",
+        "default": "./dist/parallel-threads.mjs"
+      }
+    },
+    "./parallel/web": {
+      "import": {
+        "types": "./dist/parallel-web.d.mts",
+        "default": "./dist/parallel-web.mjs"
+      }
     }
   },
   "files": [
