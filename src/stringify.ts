@@ -1,5 +1,6 @@
 import { extractObjectKeys, escapeQuotes, encodeHeaderRow, escapeTemplateText } from "./encode-fields";
 import { createWASMEncodeBytes } from "./wasm-encode-bytes";
+import { STATIC_ENCODE_MODULE, STATIC_WASM_ENCODE } from "./wasm-encode-module";
 import type { CSVEncodeInput, CSVOptions, CSVSerializeMap, ResolvedEncodeOptions } from "./types";
 
 export type CSVColumnarEncodeInput = Record<string, Float64Array | readonly unknown[]>;
@@ -657,7 +658,9 @@ const OUTPUT_START = INPUT_LIMIT;
 const META_START = 384 * 1024;
 
 function createTextPageEncoder() {
-  const module = new WebAssembly.Module(createWASMEncodeBytes());
+  const module = STATIC_WASM_ENCODE
+    ? STATIC_ENCODE_MODULE!
+    : new WebAssembly.Module(createWASMEncodeBytes());
   const { exports } = new WebAssembly.Instance(module);
   const memory = (exports.memory as WebAssembly.Memory).buffer;
   const pageEncoder = new TextEncoder();
@@ -707,6 +710,74 @@ function renderTextPage(
     }
   }
   return out;
+}
+
+function withInterpretedTextPages(
+  fallback: SessionWriter<readonly Record<string, unknown>[]>,
+  keys: readonly string[],
+  tags: string,
+  delim: string,
+  nl: string
+): SessionWriter<readonly Record<string, unknown>[]> {
+  if (keys.length < 4 || tags.split("s").length - 1 < keys.length / 2 ||
+      delim.length !== 1 || delim.charCodeAt(0) > 127 || (nl !== "\n" && nl !== "\r\n")) return fallback;
+  const kLen = keys.length;
+  const pageRows = Math.min(PAGE_ROWS, Math.floor(8192 / kLen));
+  const intCols = new Uint8Array(kLen);
+  for (let i = 0; i < kLen; i++) {
+    const t = tags[i];
+    if (t === "n" || t === "p" || t === "i") intCols[i] = 1;
+  }
+  return (data, start, end, hdr, hasHdr, fmt, esc, arrFallback, d) => {
+    if (end - start >= 1024 && encodeTextPage !== null) {
+      if (encodeTextPage === undefined) {
+        try {
+          encodeTextPage = createTextPageEncoder();
+        } catch {
+          encodeTextPage = null;
+        }
+      }
+      if (encodeTextPage) {
+        const sizes = new Int32Array(pageRows * kLen);
+        const parts: string[] = [];
+        let out = hdr;
+        for (let r = start; r < end;) {
+          const first = r;
+          const stop = Math.min(r + pageRows, end);
+          const prefix = hasHdr || first !== start;
+          let n = 0;
+          let t = 0;
+          for (; r < stop; r++) {
+            const o = data[r]!;
+            for (let c = 0; c < kLen; c++) {
+              const v = o[keys[c]!];
+              if (intCols[c] && typeof v === "number" && (v >>> 0) === v && v <= 2147483615) {
+                sizes[t + c] = v + 32;
+              } else if (typeof v === "string") {
+                parts[n++] = v;
+                sizes[t + c] = ~v.length;
+              } else {
+                const s = v == null ? "" : String(v);
+                parts[n++] = s;
+                sizes[t + c] = v != null && typeof v !== "number" && typeof v !== "boolean" ? ~s.length : s.length;
+              }
+            }
+            t += kLen;
+          }
+          parts.length = n;
+          const raw = parts.join("");
+          const block = encodeTextPage(raw, sizes, r - first, kLen, delim, nl, prefix);
+          if (block === null) {
+            out += renderTextPage(raw, sizes, r - first, kLen, delim, nl, prefix);
+            return r < end ? fallback(data, r, end, out, true, fmt, esc, arrFallback, d) : out;
+          }
+          out += block;
+        }
+        return out;
+      }
+    }
+    return fallback(data, start, end, hdr, hasHdr, fmt, esc, arrFallback, d);
+  };
 }
 
 function withTextPages(
@@ -1138,12 +1209,16 @@ export function createEncodeSession(
     const objData = data as readonly Record<string, unknown>[];
     const keys = objectKeys;
     const kLen = keys.length;
-    const objTreeFn =
+    const schemaTags =
       compiledCasts === null && kLen > 0 && kLen <= JIT_MAX_KEYS
-        ? getObjectTreeEncoder(keys, inferSchemaTags(objData, objData.length, keys.length, "object", keys), delim, nl, len >= 1024)
+        ? inferSchemaTags(objData, objData.length, keys.length, "object", keys)
+        : null;
+    const objTreeFn =
+      schemaTags !== null
+        ? getObjectTreeEncoder(keys, schemaTags, delim, nl, len >= 1024)
         : null;
 
-    const write: SessionWriter<typeof objData> = objTreeFn ?? ((rows, start, end, hdr, useHdr) => {
+    const fallbackWrite: SessionWriter<typeof objData> = (rows, start, end, hdr, useHdr) => {
       if (kLen === 0) return encodeBlankRows(end - start, hdr, useHdr, nl);
       if (compiledCasts === null) {
         if (USE_ROPE_CONCAT && kLen > JIT_MAX_KEYS) {
@@ -1157,7 +1232,13 @@ export function createEncodeSession(
       return joinRows(start, end, hdr, useHdr, nl, (r) =>
         encodeObjectRowCasts(rows[r]!, keys, kLen, delim, compiledCasts, castLen)
       );
-    });
+    };
+
+    const write: SessionWriter<typeof objData> =
+      objTreeFn ??
+      (STATIC_WASM_ENCODE && schemaTags !== null && len >= 1024
+        ? withInterpretedTextPages(fallbackWrite, keys, schemaTags, delim, nl)
+        : fallbackWrite);
     return createRangeSession(len, nl, keys, header, objData, delim, write);
   }
 

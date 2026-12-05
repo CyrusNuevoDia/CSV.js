@@ -237,3 +237,58 @@ describe("browser consumer bundles", () => {
     });
   }
 });
+
+describe("workerd (Cloudflare Workers) static WASM build", () => {
+  test("ships valid static .wasm binaries and workerd entrypoints without runtime WASM compilation", () => {
+    const scannerWasm = fs.readFileSync(path.join(distDir, "scanner.wasm"));
+    const encoderWasm = fs.readFileSync(path.join(distDir, "encoder.wasm"));
+    expect(WebAssembly.validate(scannerWasm)).toBe(true);
+    expect(WebAssembly.validate(encoderWasm)).toBe(true);
+    expect(WebAssembly.Module.exports(new WebAssembly.Module(scannerWasm)).map((e) => e.name)).toContain("scan");
+    expect(WebAssembly.Module.exports(new WebAssembly.Module(encoderWasm)).map((e) => e.name)).toContain("encode");
+
+    const workerdDir = path.join(distDir, "workerd");
+    for (const entry of ["index.mjs", "parse.mjs", "stringify.mjs", "bytes.mjs", "stream.mjs"]) {
+      expect(fs.existsSync(path.join(workerdDir, entry))).toBe(true);
+    }
+
+    const workerdFiles = fs.readdirSync(workerdDir).filter((f) => f.endsWith(".mjs"));
+    let seesScannerImport = false;
+    let seesEncoderImport = false;
+    for (const file of workerdFiles) {
+      const code = fs.readFileSync(path.join(workerdDir, file), "utf8");
+      expect(code).not.toContain("new WebAssembly.Module");
+      expect(embeddedWASMExports(code)).toEqual([]);
+      if (code.includes('"../scanner.wasm"')) seesScannerImport = true;
+      if (code.includes('"../encoder.wasm"')) seesEncoderImport = true;
+    }
+    expect(seesScannerImport).toBe(true);
+    expect(seesEncoderImport).toBe(true);
+  });
+
+  test("workerd export conditions resolve static .wasm modules cleanly for standalone consumers", async () => {
+    const entrypoint = path.resolve(distDir, "..", "workerd-consumer.mjs");
+    for (const [subpath, binding, call, expectedWasm, forbiddenWasm] of [
+      [`${pkgName}/parse`, "parse", "parse(input)", "scanner.wasm", "encoder.wasm"],
+      [`${pkgName}/stringify`, "stringify", "stringify(rows)", "encoder.wasm", "scanner.wasm"],
+      [`${pkgName}/bytes`, "bytes", "bytes(rows)", "encoder.wasm", "scanner.wasm"],
+      [`${pkgName}/stream`, "parse", "parse(input)", "scanner.wasm", "encoder.wasm"],
+    ] as const) {
+      const { outputs } = await Bun.build({
+        entrypoints: [entrypoint],
+        files: {
+          [entrypoint]: `import { ${binding} } from "${subpath}";\nconsole.log(${call});\n`,
+        },
+        conditions: ["workerd"],
+        external: ["*.wasm"],
+        minify: true,
+      });
+      expect(outputs).toHaveLength(1);
+      const bundle = await outputs[0]!.text();
+      expect(bundle).not.toContain("new WebAssembly.Module");
+      expect(embeddedWASMExports(bundle)).toEqual([]);
+      expect(bundle).toContain(expectedWasm);
+      expect(bundle).not.toContain(forbiddenWasm);
+    }
+  });
+});

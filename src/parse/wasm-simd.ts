@@ -5,6 +5,7 @@ import {
   WASM_NON_ASCII_MAP_OFFSET,
   WASM_TAPE_OFFSET,
 } from "./wasm-simd-bytes";
+import { STATIC_SCANNER_MODULE, STATIC_WASM_SCANNER } from "./wasm-scanner-module";
 
 export interface WASMSIMDScanner {
   memory: WebAssembly.Memory;
@@ -47,11 +48,13 @@ let compiledModule: WebAssembly.Module | null | undefined;
 // A short limited parse must choose its fallback without probing CSP by compiling.
 export function isWASMSIMDKnownUnavailable(): boolean {
   if (cachedAttempted) return cachedScanner === null;
+  if (STATIC_WASM_SCANNER) return typeof globalThis.WebAssembly?.Instance !== "function";
   return compiledModule === null || typeof globalThis.WebAssembly?.Instance !== "function" ||
     (compiledModule === undefined && typeof globalThis.WebAssembly?.Module !== "function");
 }
 
 export function getCompiledScannerModule(): WebAssembly.Module | null {
+  if (STATIC_WASM_SCANNER) return STATIC_SCANNER_MODULE;
   if (compiledModule !== undefined) return compiledModule;
   try {
     compiledModule = new WebAssembly.Module(createWASMScannerBytes());

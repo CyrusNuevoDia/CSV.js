@@ -9,6 +9,10 @@
   "types": "./dist/index.d.mts",
   "exports": {
     ".": {
+      "workerd": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/workerd/index.mjs"
+      },
       "import": {
         "types": "./dist/index.d.mts",
         "default": "./dist/index.mjs"
@@ -19,6 +23,10 @@
       }
     },
     "./parse": {
+      "workerd": {
+        "types": "./dist/parse.d.mts",
+        "default": "./dist/workerd/parse.mjs"
+      },
       "import": {
         "types": "./dist/parse.d.mts",
         "default": "./dist/parse.mjs"
@@ -29,6 +37,10 @@
       }
     },
     "./stringify": {
+      "workerd": {
+        "types": "./dist/stringify.d.mts",
+        "default": "./dist/workerd/stringify.mjs"
+      },
       "import": {
         "types": "./dist/stringify.d.mts",
         "default": "./dist/stringify.mjs"
@@ -39,6 +51,10 @@
       }
     },
     "./bytes": {
+      "workerd": {
+        "types": "./dist/bytes.d.mts",
+        "default": "./dist/workerd/bytes.mjs"
+      },
       "import": {
         "types": "./dist/bytes.d.mts",
         "default": "./dist/bytes.mjs"
@@ -49,6 +65,10 @@
       }
     },
     "./stream": {
+      "workerd": {
+        "types": "./dist/stream.d.mts",
+        "default": "./dist/workerd/stream.mjs"
+      },
       "import": {
         "types": "./dist/stream.d.mts",
         "default": "./dist/stream.mjs"

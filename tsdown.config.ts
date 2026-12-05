@@ -1,3 +1,5 @@
+import { copyFileSync } from "node:fs";
+import path from "node:path";
 import { defineConfig, type UserConfig } from "tsdown";
 
 const core = {
@@ -38,6 +40,40 @@ export default defineConfig([
     }],
     dts: true,
     clean: true,
+    onSuccess() {
+      copyFileSync("src/parse/scanner.wasm", "dist/scanner.wasm");
+      copyFileSync("src/encoder.wasm", "dist/encoder.wasm");
+    },
+  },
+  // Cloudflare Workers ("workerd") ESM build using static .wasm imports (no runtime WebAssembly.Module compilation).
+  {
+    ...common,
+    entry: core,
+    outDir: "dist/workerd",
+    format: "esm",
+    platform: "neutral",
+    deps: { neverBundle: [/^node:/] },
+    plugins: [{
+      name: "workerd-wasm",
+      resolveId(id, importer) {
+        if (id === "./stream" && importer?.endsWith("/src/index.ts")) {
+          return { id: "./stream.mjs", external: true };
+        }
+        if (id === "./wasm-scanner-module" && importer?.endsWith("/src/parse/wasm-simd.ts")) {
+          return path.resolve("src/parse/wasm-scanner-module.workerd.ts");
+        }
+        if (id === "./wasm-encode-module" && importer?.endsWith("/src/stringify.ts")) {
+          return path.resolve("src/wasm-encode-module.workerd.ts");
+        }
+        if (id.endsWith("scanner.wasm")) {
+          return { id: "../scanner.wasm", external: true };
+        }
+        if (id.endsWith("encoder.wasm")) {
+          return { id: "../encoder.wasm", external: true };
+        }
+      },
+    }],
+    dts: false,
   },
   {
     ...common,
