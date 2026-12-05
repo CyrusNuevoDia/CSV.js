@@ -81,6 +81,21 @@ describe("supacsv/parallel/threads", () => {
     expect(unpacked.active).toEqual(expected.active as boolean[]);
   });
 
+  test("bulk string decoding keeps cell boundaries across malformed and multibyte UTF-8", () => {
+    for (const cells of [
+      [[0x61], [0xff], [], [0x62]],
+      [[0xc3], [0xa9], [0xf0, 0x9f, 0x8c, 0x8e], [0xef, 0xbb, 0xbf, 0x61]],
+    ]) {
+      const offsets = [0];
+      for (const cell of cells) offsets.push(offsets[offsets.length - 1]! + cell.length);
+      const column = new StringColumn([{
+        startRow: 0, length: cells.length,
+        data: Uint8Array.from(cells.flat()), offsets: Uint32Array.from(offsets),
+      }]);
+      expect(column.toArray()).toEqual([...column]);
+    }
+  });
+
   test("multi-worker file-backed and SharedArrayBuffer columnar parse matches core parse exactly", async () => {
     // ~3.0 MB CSV (> 2 MB parallel threshold)
     const payload = makeLargeCSV(55_000);
@@ -140,6 +155,111 @@ describe("supacsv/parallel/threads", () => {
       expect(projected.city as string[]).toEqual(expected.city as string[]);
     } finally {
       fs.rmSync(tmpFile, { force: true });
+    }
+  });
+
+  test("file parsing preserves a doubled quote across a read boundary and the last row at EOF", async () => {
+    const prefix = '1,"';
+    // The first quote of the pair ends the first 256 KiB read of the CSV body.
+    const padding = "x".repeat(256 * 1024 - prefix.length - 1);
+    const tail = "y".repeat(256 * 1024);
+    const file = path.join(os.tmpdir(), `supacsv-quoted-${crypto.randomUUID()}.csv`);
+    fs.writeFileSync(file, `id,text\n${prefix}${padding}""edge"\n2,${tail}`);
+
+    try {
+      const result = (await parallelParse(file, {
+        layout: "columns", packed: true, workers: 2,
+      })) as ParallelColumnarResult;
+      expect(Array.from(result.id as Float64Array)).toEqual([1, 2]);
+      expect((result.text as StringColumn).toArray()).toEqual([padding + '"edge', tail]);
+    } finally {
+      fs.unlinkSync(file);
+    }
+  });
+
+  test("concurrent auto parses preserve input view bounds, row order and result ownership", async () => {
+    const rows = 55_000;
+    const payload = makeLargeCSV(rows);
+    const backing = new Uint8Array(new SharedArrayBuffer(payload.length + 128));
+    backing.fill(0x21);
+    const view = backing.subarray(64, 64 + payload.length);
+    view.set(payload);
+
+    // Start the ordinary byte input at record 2, so any swapped slices have different IDs.
+    const nextRow = payload.indexOf(10, payload.indexOf(10) + 1) + 1;
+    const options = { layout: "columns", columns: ["id", "name", "active"] } as const;
+    const pending = Promise.all([
+      parallelParse(view, { ...options, packed: true }),
+      parallelParse(payload.subarray(nextRow), {
+        ...options, packed: false, header: ["id", "name", "score", "active", "city", "note"],
+      }),
+    ]);
+    view.fill(0);
+    const [packed, plain] = await pending as [ParallelColumnarResult, ParallelColumnarResult];
+    await terminateWorkers();
+
+    const packedIds = packed.id as Float64Array;
+    const plainIds = plain.id as Float64Array;
+    expect(packedIds).toHaveLength(rows);
+    expect(plainIds).toHaveLength(rows - 1);
+    expect(packedIds.every((id, i) => id === i + 1)).toBe(true);
+    expect(plainIds.every((id, i) => id === i + 2)).toBe(true);
+    expect((packed.name as StringColumn).get(0)).toBe("user_0");
+    expect((packed.name as StringColumn).get(rows - 1)).toBe(`user_${rows - 1}`);
+    expect((packed.active as BooleanColumn).get(rows - 1)).toBe(false);
+    expect(Array.isArray(plain.name)).toBe(true);
+    expect((plain.name as string[])[0]).toBe("user_1");
+    expect((plain.active as boolean[])[0]).toBe(false);
+  });
+
+  test("ordinary byte input is snapshotted across long quoted fields and late type changes", async () => {
+    const rows = 16_000;
+    const encoder = new TextEncoder();
+    const longASCII = "street ".repeat(6_000);
+    const longUTF8 = "東京".repeat(8_000);
+    const expected: Record<"name" | "note" | "score" | "active", string[]> = {
+      name: [], note: [], score: [], active: [],
+    };
+    const lines = ["id,name,note,score,active"];
+    for (let i = 0; i < rows; i++) {
+      const name = `customer_${i}`;
+      const body = i % 251 === 73 ? (i % 2 ? longUTF8 : longASCII) : "address";
+      const note = `${body}, suite "${i}"`;
+      const score = i % 2_003 === 1_897 ? "unrated" : String(i);
+      const active = i % 2_009 === 1_903 ? "unknown" : String(i % 2 === 0);
+      expected.name.push(name);
+      expected.note.push(note);
+      expected.score.push(score);
+      expected.active.push(active);
+      lines.push(`${i},${name},"${note.replaceAll('"', '""')}",${score},${active}`);
+    }
+    const csv = lines.join("\r\n");
+
+    for (const packed of [true, false]) {
+      const input = encoder.encode(csv);
+      const pending = parallelParse(input, { layout: "columns", packed });
+      input.fill(0x21);
+      const result = (await pending) as ParallelColumnarResult;
+
+      for (const key of ["name", "note", "score", "active"] as const) {
+        const column = result[key]!;
+        if (packed) {
+          expect(column).toBeInstanceOf(StringColumn);
+          expect((column as StringColumn).toArray()).toEqual(expected[key]);
+        } else {
+          expect(Array.isArray(column)).toBe(true);
+          expect(column).toEqual(expected[key]);
+        }
+      }
+      if (packed) {
+        const notes = result.note as StringColumn;
+        for (const chunk of notes.chunks) {
+          const last = chunk.startRow + chunk.length - 1;
+          expect(notes.get(chunk.startRow)).toBe(expected.note[chunk.startRow]!);
+          expect(notes.getBytes(last)).toEqual(encoder.encode(expected.note[last]!));
+        }
+        expect(notes.getBytes(73)).toEqual(encoder.encode(expected.note[73]!));
+      }
     }
   });
 
@@ -404,6 +524,26 @@ describe("supacsv/parallel/threads", () => {
     expect(actDem.b).toBeInstanceOf(StringColumn);
     expect((actDem.b as StringColumn).toArray()).toEqual(expDem.b as string[]);
     expect(Array.from(actDem.d as Float64Array)).toEqual(Array.from(expDem.d as Float64Array));
+  });
+
+  test("concurrent numeric snapshots stay independent across pool reuse", async () => {
+    const rows = 150_000;
+    const encode = (n: number) =>
+      new TextEncoder().encode("a,b\n" + (n + "," + (n + 1) + "\n").repeat(rows));
+    const parse = (n: number) => {
+      const bytes = encode(n);
+      const pending = parallelParse(bytes, { layout: "columns", packed: true });
+      bytes.fill(0);
+      return pending as Promise<ParallelColumnarResult>;
+    };
+
+    const [first, second] = await Promise.all([parse(1_000_000), parse(2_000_000)]);
+    const third = await parse(3_000_000);
+    for (const [col, value] of [[first.a, 1_000_000], [second.b, 2_000_001], [third.a, 3_000_000]] as const) {
+      expect(col).toBeInstanceOf(Float64Array);
+      expect((col as Float64Array).length).toBe(rows);
+      expect((col as Float64Array).every((cell) => cell === value)).toBe(true);
+    }
   });
 
   test("parallel Float64 column merge (>= 16 MB F64 output) matches coreParse", async () => {

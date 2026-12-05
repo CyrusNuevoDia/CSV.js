@@ -1,19 +1,19 @@
 import fs from "node:fs";
-import { parentPort } from "node:worker_threads";
+import { parentPort, workerData } from "node:worker_threads";
 import {
   createColumnarEncodeSession,
   createEncodeSession,
   DEFAULT_SERIALIZE,
   resolveEncodeOptions,
 } from "../stringify";
+import { getWASMSIMDScanner } from "../parse/wasm-simd";
 import type { CSVOptions } from "../types";
-import { parseBytesPackedColumnar } from "./string-column";
+import { createFileSlice, parseBytesPackedColumnar, type PackedGroups, type PackedInputReader, type PackedSliceResult } from "./string-column";
+import { getCompiledPackerModule } from "./wasm-packer";
 
 const UTF8_ENCODER = new TextEncoder();
 const HAS_NODE_BUFFER = typeof Buffer !== "undefined";
-const MAX_CACHED_READ_BYTES = 12 * 1024 * 1024;
 const MAX_CACHED_F64_SAB_BYTES = 12 * 1024 * 1024;
-let reusableReadBuf: Buffer | null = null;
 let reusableF64Sab: SharedArrayBuffer | null = null;
 
 export interface ParseSliceRequest {
@@ -22,6 +22,7 @@ export interface ParseSliceRequest {
   filePath?: string;
   sab?: SharedArrayBuffer;
   buffer?: ArrayBuffer;
+  blocks?: ArrayBuffer[];
   start: number;
   end: number;
   delimCode: number;
@@ -55,28 +56,11 @@ export interface MergeF64Request {
 
 export type ThreadWorkerRequest = ParseSliceRequest | EncodeSliceRequest | MergeF64Request;
 
-export interface SerializedColumn {
-  kind: "f64" | "str" | "bool";
-  f64Sab?: SharedArrayBuffer;
-  f64Buffer?: ArrayBuffer;
-  f64ByteOffset?: number;
-  f64Length?: number;
-  dataBuffer?: ArrayBuffer;
-  dataByteOffset?: number;
-  dataLength?: number;
-  offsetsBuffer?: ArrayBuffer;
-  offsetsByteOffset?: number;
-  offsetsLength?: number;
-  bitsBuffer?: ArrayBuffer;
-  bitsByteOffset?: number;
-  bitsLength?: number;
-}
-
-export interface ParseSliceResponse {
+export interface ParseSliceResponse extends PackedSliceResult {
   id: number;
   kind: "parse-ok";
-  rowCount: number;
-  columns: SerializedColumn[];
+  groupData?: ArrayBuffer[];
+  groupSlabs?: ArrayBuffer[];
 }
 
 export interface EncodeSliceResponse {
@@ -108,223 +92,123 @@ export type ThreadWorkerResponse =
   | MergeF64Response
   | WorkerErrorResponse;
 
+function readOwnedBlocks(buffers: ArrayBuffer[], length: number): PackedInputReader {
+  const blocks = buffers.map(buffer => new Uint8Array(buffer));
+  const stride = blocks[0]!.length;
+  return {
+    blocks,
+    length,
+    readInto(target, targetOffset, size, position) {
+      let i = Math.floor(position / stride);
+      let from = position % stride;
+      let copied = 0;
+      while (copied < size) {
+        const block = blocks[i++]!;
+        const count = Math.min(size - copied, block.length - from);
+        const bytes = count === block.length ? block : block.subarray(from, from + count);
+        target.set(bytes, targetOffset + copied);
+        copied += count;
+        from = 0;
+      }
+      return copied;
+    },
+  };
+}
+
+function transferColumns(
+  result: PackedSliceResult,
+  shared: SharedArrayBuffer | null,
+  transfer: ArrayBuffer[]
+): void {
+  let sharedOffset = 0;
+  for (const col of result.columns) {
+    if (col.kind === "str") {
+      transfer.push(col.data!.buffer as ArrayBuffer, col.offsets!.buffer as ArrayBuffer);
+    } else if (col.kind === "bool") {
+      transfer.push(col.bits!.buffer as ArrayBuffer);
+    } else if (shared) {
+      const values = col.f64!;
+      col.f64 = new Float64Array(shared, sharedOffset, values.length);
+      col.f64.set(values);
+      sharedOffset += values.byteLength;
+    } else {
+      transfer.push(col.f64!.buffer as ArrayBuffer);
+    }
+  }
+}
+
 if (parentPort) {
+  if (workerData?.scannerModule) getWASMSIMDScanner(workerData.scannerModule);
+  if (workerData?.packerModule) getCompiledPackerModule(workerData.packerModule);
   parentPort.on("message", (msg: ThreadWorkerRequest) => {
     try {
       if (msg.kind === "parse-slice") {
-        let slice: Uint8Array;
-        if (msg.filePath !== undefined) {
-          const len = msg.end - msg.start;
-          let buf: Buffer;
-          if (len <= MAX_CACHED_READ_BYTES) {
-            if (reusableReadBuf === null || reusableReadBuf.length < len) {
-              reusableReadBuf = Buffer.allocUnsafe(len);
-            }
-            buf = reusableReadBuf;
+        const fd = msg.filePath === undefined ? null : fs.openSync(msg.filePath, "r");
+        let result;
+        let groups: PackedGroups | undefined;
+        try {
+          let slice: Uint8Array | PackedInputReader;
+          if (fd !== null) {
+            slice = createFileSlice(fd, msg.start, msg.end, fs.readSync);
+          } else if (msg.sab !== undefined) {
+            slice = HAS_NODE_BUFFER
+              ? Buffer.from(msg.sab, msg.start, msg.end - msg.start)
+              : new Uint8Array(msg.sab, msg.start, msg.end - msg.start);
+          } else if (msg.buffer !== undefined) {
+            slice = new Uint8Array(msg.buffer);
+            groups = { slabs: [], data: [] };
+          } else if (msg.blocks) {
+            slice = readOwnedBlocks(msg.blocks, msg.end - msg.start);
+            groups = { slabs: [], data: [] };
           } else {
-            buf = Buffer.allocUnsafe(len);
+            throw new Error("Missing slice input");
           }
-          const fd = fs.openSync(msg.filePath, "r");
-          try {
-            let totalRead = 0;
-            while (totalRead < len) {
-              const n = fs.readSync(fd, buf, totalRead, len - totalRead, msg.start + totalRead);
-              if (n <= 0) break;
-              totalRead += n;
-            }
-            slice = totalRead === len && buf.length === len ? buf : buf.subarray(0, totalRead);
-          } finally {
-            fs.closeSync(fd);
-          }
-        } else if (msg.sab !== undefined) {
-          slice = HAS_NODE_BUFFER
-            ? Buffer.from(msg.sab, msg.start, msg.end - msg.start)
-            : new Uint8Array(msg.sab, msg.start, msg.end - msg.start);
-        } else if (msg.buffer !== undefined) {
-          slice = new Uint8Array(msg.buffer);
-        } else {
-          throw new Error("Missing slice input");
+          result = parseBytesPackedColumnar(
+            slice,
+            msg.delimCode,
+            msg.colCount,
+            msg.cast,
+            msg.sourceIndices,
+            msg.estimatedRows,
+            groups
+          );
+        } finally {
+          if (fd !== null) fs.closeSync(fd);
         }
 
-        const result = parseBytesPackedColumnar(
-          slice,
-          msg.delimCode,
-          msg.colCount,
-          msg.cast,
-          msg.sourceIndices,
-          msg.estimatedRows
-        );
-
-        const useF64SabHint = msg.allowF64Sab === true && typeof SharedArrayBuffer !== "undefined";
-        const colsLen = result.columns.length;
-        // When allowF64Sab is true (1-to-1 worker pass), keep F64 columns in reusableF64Sab (up to cap)
-        // so parallel multi-column merge-f64 can read all slices directly from SharedArrayBuffer.
-        // When allowF64Sab is false (work-stealing), transfer large tightly-sized Float64Array buffers directly.
-        const canDirectTransferF64 = !useF64SabHint && colsLen <= 16;
-        const directF64 = canDirectTransferF64 ? new Uint8Array(colsLen) : null;
-        let f64Bytes = 0;
-        let slabBytes = 0;
-        for (let i = 0; i < colsLen; i++) {
-          const col = result.columns[i]!;
-          if (col.kind === "f64" && col.f64) {
-            const f64 = col.f64;
-            const bLen = f64.byteLength;
-            if (
-              directF64 !== null &&
-              bLen >= 64 * 1024 &&
-              f64.byteOffset === 0 &&
-              f64.buffer.byteLength <= bLen * 1.5
-            ) {
-              directF64[i] = 1;
-            } else if (useF64SabHint) {
-              f64Bytes += bLen;
-            } else {
-              slabBytes = ((slabBytes + 7) & ~7) + bLen;
-            }
-          } else if (col.kind === "str" && col.data && col.offsets) {
-            slabBytes = ((slabBytes + 3) & ~3) + col.offsets.byteLength + col.data.byteLength;
-          } else if (col.kind === "bool" && col.bits) {
-            slabBytes += col.bits.byteLength;
+        // Only a multi-column numeric merge benefits from shared storage. String and
+        // boolean builders already own transferable, zero-initialized backing buffers.
+        const numeric = msg.allowF64Sab && !groups?.slabs.length
+          ? result.columns.filter(col => col.kind === "f64")
+          : [];
+        const sharedBytes = numeric.length > 1
+          ? numeric.reduce((n, col) => n + col.f64!.byteLength, 0)
+          : 0;
+        let shared: SharedArrayBuffer | null = null;
+        if (sharedBytes > 0 && sharedBytes <= MAX_CACHED_F64_SAB_BYTES) {
+          if (!reusableF64Sab || reusableF64Sab.byteLength < sharedBytes) {
+            reusableF64Sab = new SharedArrayBuffer(sharedBytes);
           }
+          shared = reusableF64Sab;
         }
 
-        const canCacheF64Sab =
-          useF64SabHint && f64Bytes > 0 && f64Bytes <= MAX_CACHED_F64_SAB_BYTES;
-        if (!canCacheF64Sab && f64Bytes > 0) {
-          // Move F64 bytes into transferable slab when exceeding cached SAB cap or SAB unavailable
-          f64Bytes = 0;
-          slabBytes = 0;
-          for (let i = 0; i < colsLen; i++) {
-            const col = result.columns[i]!;
-            if (col.kind === "f64" && col.f64) {
-              if (directF64 === null || directF64[i] === 0) {
-                slabBytes = ((slabBytes + 7) & ~7) + col.f64.byteLength;
-              }
-            } else if (col.kind === "str" && col.data && col.offsets) {
-              slabBytes = ((slabBytes + 3) & ~3) + col.offsets.byteLength + col.data.byteLength;
-            } else if (col.kind === "bool" && col.bits) {
-              slabBytes += col.bits.byteLength;
-            }
-          }
-        }
-        const useF64Sab = canCacheF64Sab;
-
-        if (useF64Sab && f64Bytes > 0) {
-          if (reusableF64Sab === null || reusableF64Sab.byteLength < f64Bytes) {
-            reusableF64Sab = new SharedArrayBuffer(f64Bytes);
-          }
-        }
-
-        let slab: ArrayBuffer | null = null;
-        if (slabBytes > 0) {
-          if (HAS_NODE_BUFFER && slabBytes >= 8192) {
-            const slow = Buffer.allocUnsafeSlow(slabBytes);
-            if (slow.byteOffset === 0 && slow.buffer.byteLength === slabBytes) {
-              slab = slow.buffer as ArrayBuffer;
-            }
-          }
-          if (slab === null) {
-            slab = new ArrayBuffer(slabBytes);
-          }
-        }
-        const slabU8 = slab !== null ? new Uint8Array(slab) : null;
-        const transfer: ArrayBuffer[] = slab !== null ? [slab] : [];
-        const columns: SerializedColumn[] = new Array(colsLen);
-        let f64Off = 0;
-        let slabOff = 0;
-
-        for (let i = 0; i < colsLen; i++) {
-          const col = result.columns[i]!;
-          if (col.kind === "f64" && col.f64) {
-            const bLen = col.f64.byteLength;
-            if (directF64 !== null && directF64[i] === 1) {
-              const ab = col.f64.buffer as ArrayBuffer;
-              transfer.push(ab);
-              columns[i] = {
-                kind: "f64",
-                f64Buffer: ab,
-                f64ByteOffset: 0,
-                f64Length: col.f64.length,
-              };
-            } else if (useF64Sab && reusableF64Sab !== null) {
-              new Float64Array(reusableF64Sab, f64Off, col.f64.length).set(col.f64);
-              columns[i] = {
-                kind: "f64",
-                f64Sab: reusableF64Sab,
-                f64ByteOffset: f64Off,
-                f64Length: col.f64.length,
-              };
-              f64Off += bLen;
-            } else {
-              const alignedOff = (slabOff + 7) & ~7;
-              while (slabOff < alignedOff) slabU8![slabOff++] = 0;
-              new Float64Array(slab!, slabOff, col.f64.length).set(col.f64);
-              columns[i] = {
-                kind: "f64",
-                f64Buffer: slab!,
-                f64ByteOffset: slabOff,
-                f64Length: col.f64.length,
-              };
-              slabOff += bLen;
-            }
-          } else if (col.kind === "str" && col.data && col.offsets) {
-            const alignedOff = (slabOff + 3) & ~3;
-            while (slabOff < alignedOff) slabU8![slabOff++] = 0;
-            const oLen = col.offsets.byteLength;
-            const dLen = col.data.byteLength;
-            if (oLen > 0) {
-              new Uint32Array(slab!, slabOff, col.offsets.length).set(col.offsets);
-            }
-            const oOff = slabOff;
-            slabOff += oLen;
-            if (dLen > 0) {
-              slabU8!.set(col.data, slabOff);
-            }
-            const dOff = slabOff;
-            slabOff += dLen;
-            columns[i] = {
-              kind: "str",
-              dataBuffer: slab!,
-              dataByteOffset: dOff,
-              dataLength: dLen,
-              offsetsBuffer: slab!,
-              offsetsByteOffset: oOff,
-              offsetsLength: col.offsets.length,
-            };
-          } else if (col.kind === "bool" && col.bits) {
-            const bLen = col.bits.byteLength;
-            if (bLen > 0) {
-              slabU8!.set(col.bits, slabOff);
-            }
-            columns[i] = {
-              kind: "bool",
-              bitsBuffer: slab!,
-              bitsByteOffset: slabOff,
-              bitsLength: bLen,
-            };
-            slabOff += bLen;
-          } else {
-            columns[i] = {
-              kind: "str",
-              dataBuffer: new ArrayBuffer(0),
-              dataByteOffset: 0,
-              dataLength: 0,
-              offsetsBuffer: new ArrayBuffer(0),
-              offsetsByteOffset: 0,
-              offsetsLength: 0,
-            };
-          }
-        }
-        if (slabU8 !== null && slabOff < slabBytes) {
-          slabU8.fill(0, slabOff, slabBytes);
-        }
-
+        const transfer: ArrayBuffer[] = [];
+        transferColumns(result, shared, transfer);
         const response: ParseSliceResponse = {
           id: msg.id,
           kind: "parse-ok",
           rowCount: result.rowCount,
-          columns,
+          columns: result.columns,
         };
+        if (groups?.slabs.length) {
+          response.groupData = groups.data;
+          response.groupSlabs = groups.slabs;
+          for (const buffer of groups.data) transfer.push(buffer);
+          for (const slab of groups.slabs) {
+            transfer.push(slab);
+            response.rowCount += new Int32Array(slab, 0, 1)[0]!;
+          }
+        }
         parentPort!.postMessage(response, transfer);
         return;
       }
