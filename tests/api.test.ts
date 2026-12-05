@@ -263,6 +263,76 @@ describe("supacsv v1.0 API contract", () => {
     expect([...stream.stringify(rows, options)].join("")).toBe(expected.join("\n"));
   });
 
+  test("large numeric and text tables retain each cell's spelling when a later page needs escaping", () => {
+    const options = { header: false, delimiter: "\t", newline: "\n" };
+    const ids = [0, 9, 10, 99, 10000, 2147483647, 2147483648, -1];
+    const numbers = Array.from({ length: 3200 }, (_, i) => ({
+      x: 1.25 + (i % 8), y: 1.125, z: i % 10, label: "short",
+    }));
+    const late = [1.2500000000000002, -0, NaN, Infinity, -Infinity, 1e21, Number.MIN_VALUE];
+    late.forEach((v, i) => { numbers[1101 + i]!.x = v; });
+    numbers[2150]!.label = 'a"💎\ud800';
+    const text = numbers.map((_, i): Record<string, unknown> => ({
+      index: ids[i % ids.length], name: "a,b", "date/time": "x\r\ny", label: "short",
+    }));
+    text[1555]!.label = { toString: () => '💎"\t\ufeff\ud800' };
+    delete text[1801]!.name;
+    for (const rows of [numbers, text]) {
+      const keys = Object.keys(rows[0]!);
+      const expected = rows.map(row => stringify([keys.map(k => (row as Record<string, unknown>)[k])], options)).join("\n");
+      expect(stringify(rows, options)).toBe(expected);
+      expect([...stream.stringify(rows, options)].join("")).toBe(expected);
+      expect(Buffer.compare(bytes(rows, options), Buffer.from(expected))).toBe(0);
+      expect(Buffer.compare(Buffer.concat([...stream.bytes(rows, options)]), Buffer.from(expected))).toBe(0);
+    }
+  });
+
+  test("reentrant encoding preserves the current page and reads each getter once", () => {
+    const inner = Array(2048).fill({ a: "inner", b: 12, c: "inside", d: "ascii" });
+    const outer = Array.from({ length: 2200 }, () => ({ a: "outer", b: 34, c: "outside", d: "ascii" }));
+    outer[905]!.c = 'inner"quote';
+    const options = { header: false, newline: "\n" };
+    const expected = outer.map(row => stringify([row], options)).join("\n");
+    const referenceInner = stringify(inner, options);
+    let reads = 0;
+    Object.defineProperty(outer[905], "c", { get() {
+      reads++;
+      expect(stringify(inner, options)).toBe(referenceInner);
+      return 'inner"quote';
+    } });
+    expect(stringify(outer, options)).toBe(expected);
+    expect(reads).toBe(1);
+  });
+
+  test("wide pages expand integer markers without overwriting subsequent cells", () => {
+    const keys = Array.from({ length: 64 }, (_, i) => "field" + i);
+    const row = Object.fromEntries(keys.map((key, c) => [key, c % 2 ? 2147483615 : "a".repeat(30)]));
+    const rows = Array<typeof row>(2048).fill(row);
+    const line = stringify([row], { header: false });
+    expect(stringify(rows, { header: false })).toBe(Array<string>(rows.length).fill(line).join("\r\n"));
+  });
+
+  test("iterable batches keep the first row's keys and the separator before a final empty row", async () => {
+    const rows: Record<string, unknown>[] = Array.from({ length: 2000 }, (_, i) => ({ x: i, y: "a" }));
+    rows.push({ extra: "unused", y: "last" }, {});
+    for (const data of [rows, [...rows.slice(0, 2000), ["array"]], [...Array<unknown[]>(2000).fill(["a"]), []]]) {
+      const expected = stringify(data);
+      expect([...stream.stringify(data.values())].join("")).toBe(expected);
+      const chunks = await Array.fromAsync(stream.stringify((async function* () { yield* data; })()));
+      expect(chunks.join("")).toBe(expected);
+    }
+  });
+
+  test("stream bytes preserve a surrogate pair split between a row and a custom separator", async () => {
+    const rows = Array<readonly string[]>(4001).fill(["\udc00x\ud800"]);
+    const options = { cast: ["primitive"] as const, newline: "\udc00\ud800" };
+    const expected = Buffer.from(stringify(rows, options));
+    expect(Buffer.compare(Buffer.concat([...stream.bytes(rows, options)]), expected)).toBe(0);
+    expect(Buffer.compare(Buffer.concat([...stream.bytes(rows.values(), options)]), expected)).toBe(0);
+    const chunks = await Array.fromAsync(stream.bytes((async function* () { yield* rows; })(), options));
+    expect(Buffer.compare(Buffer.concat(chunks), expected)).toBe(0);
+  });
+
   test("flag columns preserve unsampled values and custom delimiters", () => {
     for (const sep of [",", "$`"]) {
       const rows: unknown[][] = Array.from({ length: 80 }, () => [true, 0, false]);
