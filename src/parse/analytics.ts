@@ -288,6 +288,33 @@ export class ColumnarCollector {
       } else if (mode === MODE_ARR) {
         const arr = this.arrCols[c]!;
         if (arr.length !== rows) arr.length = rows;
+        // Keep columnar results strictly column-typed (Arrow/Polars style):
+        // pure boolean[] stays boolean[], pure string[] stays string[], and
+        // mixed primitive columns (e.g. numbers + strings) normalize to string[].
+        if (this.allowNumeric && rows > 0) {
+          let hasStr = false;
+          let hasNum = false;
+          let hasBool = false;
+          let hasOther = false;
+          for (let i = 0; i < rows; i++) {
+            const t = typeof arr[i];
+            if (t === "string") hasStr = true;
+            else if (t === "number") hasNum = true;
+            else if (t === "boolean") hasBool = true;
+            else if (t !== "undefined") {
+              hasOther = true;
+              break;
+            }
+          }
+          if (!hasOther && (hasNum || (hasStr && hasBool))) {
+            for (let i = 0; i < rows; i++) {
+              const v = arr[i];
+              if (v !== undefined && typeof v !== "string") {
+                arr[i] = String(v);
+              }
+            }
+          }
+        }
         vectors[c] = arr;
       } else {
         vectors[c] = [];

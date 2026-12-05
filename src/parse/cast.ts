@@ -31,6 +31,7 @@ CAST_LEAD[102] = 2; // f
 
 const POW10 = [
   1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+  1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
 
 export const POW10_F64 = new Float64Array(POW10);
@@ -294,7 +295,7 @@ export function parseNumberFromBytes(bytes: Uint8Array, start: number, end: numb
   return parseNumberFallbackBytes(bytes, start, end, bytes[start]!);
 }
 
-function parseFloatValidatedBytes(bytes: Uint8Array, start: number, end: number): number | undefined {
+export function parseFloatValidatedBytes(bytes: Uint8Array, start: number, end: number): number | undefined {
   let i = start;
   const b0 = bytes[i]!;
   if (b0 === 45 || b0 === 43) i++;

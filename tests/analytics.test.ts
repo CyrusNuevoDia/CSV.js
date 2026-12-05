@@ -109,9 +109,9 @@ describe("columns projection and layout: 'columns' analytics modes", () => {
       expect(cols.price).toBeInstanceOf(Float64Array);
       expect(Array.from(cols.price as Float64Array)).toEqual([10.5, 20.25, -3.5]);
 
-      // mixed column started numeric (100, 200) then promoted on "N/A"
+      // mixed column started numeric (100, 200) then normalized to string[] on "N/A"
       expect(Array.isArray(cols.mixed)).toBe(true);
-      expect(cols.mixed).toEqual([100, 200, "N/A"]);
+      expect(cols.mixed).toEqual(["100", "200", "N/A"]);
 
       expect(Array.isArray(cols.flag)).toBe(true);
       expect(cols.flag).toEqual([true, false, true]);
@@ -158,8 +158,10 @@ describe("columns projection and layout: 'columns' analytics modes", () => {
 
     // cut is string[]
     expect(wasmCols.cut).toEqual(strCols.cut);
-    // z is mixed -> promoted to plain array
+    // z is mixed -> normalized to uniform string[]
     expect(Array.isArray(strCols.z)).toBe(true);
+    expect((strCols.z as string[])[0]).toBe("bad");
+    expect((strCols.z as string[])[1]).toBe("1");
     expect(wasmCols.z).toEqual(strCols.z);
     // missing -> array of undefined
     expect((strCols.missing as unknown[]).length).toBe(1200);

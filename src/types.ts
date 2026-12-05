@@ -49,7 +49,7 @@ export type CSVCastOption =
   | boolean
   | readonly (CSVParseCastName | CSVEncodeCastName | CSVCustomParseCast | CSVCustomEncodeCast)[];
 
-export type CSVColumnData = Float64Array | string[] | unknown[];
+export type CSVColumnData = Float64Array | string[] | boolean[] | unknown[];
 export type CSVColumnarResult = Record<string, CSVColumnData>;
 
 export interface CSVOptions {
