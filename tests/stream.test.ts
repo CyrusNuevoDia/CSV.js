@@ -603,6 +603,33 @@ describe("CSV.stream sync and async compliance", () => {
     }
   });
 
+  test("ASCII autocast preserves cell types and row indices when a callback starts another byte stream", () => {
+    const options = { header: false, cast: true, delimiter: ",", newline: "\r\n" } as const;
+    const cells = [
+      "000000001", "999999999", "1000000000", "9007199254740993", "-0", "+.5",
+      ".1", "123.", "3E-2", "1e9999", "4.5.6", "1e+", "-", ".", "true", "false",
+      "tall", "fable", '"42"', '"true"', "",
+    ];
+    const row = (i: number) => [i, '"x,y"', ...cells.slice(i % cells.length), ...cells.slice(0, i % cells.length)].join(",");
+    const lines = Array.from({ length: 900 }, (_, i) => row(i));
+    lines.splice(200, 0, '200,x"9,"a""b"');
+    lines.splice(500, 0, '500,"' + "q".repeat(70_000) + '\r\nend",2', "501,1", "502,1,2,3");
+    const text = lines.join("\r\n");
+    const inner = enc.encode('91,"not a number",true\r\n'.repeat(600));
+    const expected = CSV.parse(text, options);
+    const actual: unknown[] = [];
+    CSV.stream.parse([enc.encode(text)], options, (value, index) => {
+      if (index === 111) {
+        let innerCount = 0;
+        CSV.stream.parse([inner], options, () => { innerCount++; });
+        expect(innerCount).toBe(600);
+      }
+      expect(index).toBe(actual.length);
+      actual.push(value);
+    });
+    expect(actual).toEqual(expected);
+  });
+
   test("stream.stringify and stream.bytes match stringify and bytes across arrays, objects, columnar, and iterables", async () => {
     const objRows = Array.from({ length: 4500 }, (_, i) => ({
       id: i,

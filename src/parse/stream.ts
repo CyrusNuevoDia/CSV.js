@@ -15,12 +15,12 @@ import type {
 } from "../types";
 import { getWASMSIMDScanner } from "./wasm-simd";
 
-const LIMIT_REACHED = Symbol();
+const LIMIT_REACHED = /*#__PURE__*/ Symbol();
 const DETECT_SAMPLE_LIMIT = 4096;
 const SLICE_CHUNK_SIZE = 262144;
 const FIRST_ROW_BATCH_SIZE = 16 * 1024;
 const ROW_BATCH_SIZE = 64 * 1024;
-const EMPTY_BYTES = new Uint8Array(0);
+const EMPTY_BYTES = /*#__PURE__*/ new Uint8Array(0);
 
 // A nearby physical LF avoids joining most pieces to a partial row. The
 // splitter still validates quoted and multiline fields at either boundary.

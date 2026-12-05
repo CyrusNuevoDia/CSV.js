@@ -1,4 +1,4 @@
-import type { ObjectRowBuilder } from "./row-builder";
+import { createObjectRowBuilder, type ObjectRowBuilder } from "./row-builder";
 import type { CSVColumnData, CSVColumnarResult } from "../types";
 
 export interface ColumnProjection {
@@ -37,63 +37,8 @@ export function createColumnProjection(
   return { names, sourceIndices, keepMask, maxSourceIndex };
 }
 
-let cachedCanUseJIT: boolean | null = null;
-function canUseJIT(): boolean {
-  if (cachedCanUseJIT !== null) return cachedCanUseJIT;
-  try {
-    const probe = new Function("return 1") as () => number;
-    cachedCanUseJIT = probe() === 1;
-  } catch {
-    cachedCanUseJIT = false;
-  }
-  return cachedCanUseJIT;
-}
-
-export function createProjectedObjectRowBuilder(
-  projection: ColumnProjection
-): ObjectRowBuilder {
-  const { names, sourceIndices } = projection;
-  const len = names.length;
-  let hasProto = false;
-  for (let i = 0; i < len; i++) {
-    if (names[i] === "__proto__") {
-      hasProto = true;
-      break;
-    }
-  }
-
-  if (!hasProto && len <= 128 && canUseJIT()) {
-    const props = new Array<string>(len);
-    for (let i = 0; i < len; i++) {
-      const srcIdx = sourceIndices[i]!;
-      props[i] = `${JSON.stringify(names[i]!)}:${srcIdx >= 0 ? `v[${srcIdx}]` : "undefined"}`;
-    }
-    try {
-      return new Function("v", `return {${props.join(",")}};`) as ObjectRowBuilder;
-    } catch {
-      // fall through
-    }
-  }
-
-  return (values: readonly unknown[]) => {
-    const obj: Record<string, unknown> = {};
-    for (let i = 0; i < len; i++) {
-      const key = names[i]!;
-      const srcIdx = sourceIndices[i]!;
-      const val = srcIdx >= 0 ? values[srcIdx] : undefined;
-      if (key === "__proto__") {
-        Object.defineProperty(obj, "__proto__", {
-          value: val,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      } else {
-        obj[key] = val;
-      }
-    }
-    return obj;
-  };
+export function createProjectedObjectRowBuilder(projection: ColumnProjection): ObjectRowBuilder {
+  return createObjectRowBuilder(projection.names, projection.sourceIndices);
 }
 
 export const MODE_UNSET = 0;
@@ -207,71 +152,33 @@ export class ColumnarCollector {
     const f64Cols = this.f64Cols;
     const arrCols = this.arrCols;
 
-    if (rowIdx > 0) {
-      for (let c = 0; c < outCols; c++) {
-        const val =
-          src !== null
-            ? src[c]! >= 0 && src[c]! < len
-              ? values[src[c]!]
-              : undefined
-            : c < len
-              ? values[c]
-              : undefined;
-        const mode = modes[c]!;
-        if (mode === MODE_ARR) {
-          arrCols[c]![rowIdx] = val;
-        } else if (mode === MODE_F64) {
-          if (typeof val === "number") {
-            const buf = f64Cols[c]!;
-            if (rowIdx < buf.length) {
-              buf[rowIdx] = val;
-            } else {
-              this.growF64(c, val, rowIdx);
-            }
-          } else {
-            this.promoteToArray(c, val, rowIdx);
-          }
+    for (let c = 0; c < outCols; c++) {
+      const index = src === null ? c : src[c]!;
+      const val = index >= 0 && index < len ? values[index] : undefined;
+      const mode = modes[c]!;
+      if (mode === MODE_ARR) {
+        arrCols[c]![rowIdx] = val;
+      } else if (mode === MODE_F64) {
+        if (typeof val === "number") {
+          const buf = f64Cols[c]!;
+          if (rowIdx < buf.length) buf[rowIdx] = val;
+          else this.growF64(c, val, rowIdx);
         } else {
-          if (typeof val === "number") {
-            const buf = new Float64Array(INITIAL_COL_CAP);
-            buf[rowIdx] = val;
-            f64Cols[c] = buf;
-            modes[c] = MODE_F64;
-          } else {
-            const arr = new Array<unknown>(rowIdx + 1);
-            arr[rowIdx] = val;
-            arrCols[c] = arr;
-            modes[c] = MODE_ARR;
-          }
-          this.modeVersion++;
+          this.promoteToArray(c, val, rowIdx);
         }
-      }
-    } else {
-      for (let c = 0; c < outCols; c++) {
-        const val =
-          src !== null
-            ? src[c]! >= 0 && src[c]! < len
-              ? values[src[c]!]
-              : undefined
-            : c < len
-              ? values[c]
-              : undefined;
-        const mode = modes[c]!;
-        if (mode === MODE_ARR) {
-          arrCols[c]![0] = val;
-        } else if (typeof val === "number") {
-          const buf = new Float64Array(this.initCap);
-          buf[0] = val;
+      } else {
+        if (typeof val === "number") {
+          const buf = new Float64Array(rowIdx === 0 ? this.initCap : INITIAL_COL_CAP);
+          buf[rowIdx] = val;
           f64Cols[c] = buf;
           modes[c] = MODE_F64;
-          this.modeVersion++;
         } else {
-          const arr = new Array<unknown>(this.initCap);
-          arr[0] = val;
+          const arr = new Array<unknown>(rowIdx === 0 ? this.initCap : rowIdx + 1);
+          arr[rowIdx] = val;
           arrCols[c] = arr;
           modes[c] = MODE_ARR;
-          this.modeVersion++;
         }
+        this.modeVersion++;
       }
     }
     this.rowCount = rowIdx + 1;
@@ -288,33 +195,7 @@ export class ColumnarCollector {
       } else if (mode === MODE_ARR) {
         const arr = this.arrCols[c]!;
         if (arr.length !== rows) arr.length = rows;
-        // Keep columnar results strictly column-typed (Arrow/Polars style):
-        // pure boolean[] stays boolean[], pure string[] stays string[], and
-        // mixed primitive columns (e.g. numbers + strings) normalize to string[].
-        if (this.allowNumeric && rows > 0) {
-          let hasStr = false;
-          let hasNum = false;
-          let hasBool = false;
-          let hasOther = false;
-          for (let i = 0; i < rows; i++) {
-            const t = typeof arr[i];
-            if (t === "string") hasStr = true;
-            else if (t === "number") hasNum = true;
-            else if (t === "boolean") hasBool = true;
-            else if (t !== "undefined") {
-              hasOther = true;
-              break;
-            }
-          }
-          if (!hasOther && (hasNum || (hasStr && hasBool))) {
-            for (let i = 0; i < rows; i++) {
-              const v = arr[i];
-              if (v !== undefined && typeof v !== "string") {
-                arr[i] = String(v);
-              }
-            }
-          }
-        }
+        if (this.allowNumeric) normalizeColumnTypes(arr);
         vectors[c] = arr;
       } else {
         vectors[c] = [];
@@ -325,23 +206,34 @@ export class ColumnarCollector {
       return vectors;
     }
 
-    const result: CSVColumnarResult = {};
-    const names = this.names;
-    if (names !== null) {
-      for (let c = 0; c < cols; c++) {
-        const key = names[c]!;
-        if (key === "__proto__") {
-          Object.defineProperty(result, "__proto__", {
-            value: vectors[c]!,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        } else {
-          result[key] = vectors[c]!;
-        }
+    // fromEntries defines duplicate names in order and "__proto__" as an own data property.
+    return Object.fromEntries((this.names ?? []).map((name, i) => [name, vectors[i]!]));
+  }
+}
+
+// Mixed primitive columns share the same string representation after a single parse or a worker merge.
+export function normalizeColumnTypes(arr: unknown[]): void {
+  const rows = arr.length;
+  let hasStr = false;
+  let hasNum = false;
+  let hasBool = false;
+  let hasOther = false;
+  for (let i = 0; i < rows; i++) {
+    const t = typeof arr[i];
+    if (t === "string") hasStr = true;
+    else if (t === "number") hasNum = true;
+    else if (t === "boolean") hasBool = true;
+    else if (t !== "undefined") {
+      hasOther = true;
+      break;
+    }
+  }
+  if (!hasOther && (hasNum || (hasStr && hasBool))) {
+    for (let i = 0; i < rows; i++) {
+      const v = arr[i];
+      if (v !== undefined && typeof v !== "string") {
+        arr[i] = String(v);
       }
     }
-    return result;
   }
 }

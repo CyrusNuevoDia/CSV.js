@@ -21,72 +21,28 @@ export const COL_MIXED = 4;
 
 // Lookup table for fast first-byte dispatch: 1 = numeric lead, 2 = boolean lead.
 // Sized to 256 so Uint8Array byte lookups never need a `< 128` guard.
-export const CAST_LEAD = new Uint8Array(256);
-for (let c = 48; c <= 57; c++) CAST_LEAD[c] = 1; // 0-9
-CAST_LEAD[43] = 1; // +
-CAST_LEAD[45] = 1; // -
-CAST_LEAD[46] = 1; // .
-CAST_LEAD[116] = 2; // t
-CAST_LEAD[102] = 2; // f
+export const CAST_LEAD = /*#__PURE__*/ createCastLeadTable();
+
+function createCastLeadTable(): Uint8Array {
+  const lead = new Uint8Array(256);
+  lead.fill(1, 48, 58); // 0-9
+  lead[43] = lead[45] = lead[46] = 1; // + - .
+  lead[102] = lead[116] = 2; // f t
+  return lead;
+}
 
 const POW10 = [
   1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
   1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
 
-export const POW10_F64 = new Float64Array(POW10);
+export const POW10_F64 = /*#__PURE__*/ new Float64Array(POW10);
 
-const ASCII_DECODER = new TextDecoder("ascii");
+const ASCII_DECODER = /*#__PURE__*/ new TextDecoder("ascii");
 const USE_SUBSTRING = typeof (globalThis as Record<string, unknown>).Bun !== "undefined";
 
 function sliceStr(s: string, start: number, end: number): string {
   return USE_SUBSTRING ? s.substring(start, end) : s.slice(start, end);
-}
-
-function parseNumberFallbackString(
-  str: string,
-  start: number,
-  end: number,
-  c0: number
-): number | undefined {
-  let i = start;
-  const negative = c0 === 45;
-  if (negative || c0 === 43) i++;
-  if (i >= end) return undefined;
-
-  let intPart = 0;
-  let digits = 0;
-  let hasDot = false;
-  let fracDigits = 0;
-
-  while (i < end) {
-    const ch = str.charCodeAt(i);
-    if (ch >= 48 && ch <= 57) {
-      intPart = intPart * 10 + (ch - 48);
-      digits++;
-      if (hasDot) fracDigits++;
-      if (digits > 15) {
-        return parseFloatValidatedString(str, start, end);
-      }
-      i++;
-    } else if (ch === 46 && !hasDot) {
-      hasDot = true;
-      i++;
-    } else if ((ch === 101 || ch === 69) && digits > 0) {
-      const e1 = i + 1 < end ? str.charCodeAt(i + 1) : 0;
-      if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
-        return parseFloatValidatedString(str, start, end);
-      }
-      return undefined;
-    } else {
-      return undefined;
-    }
-  }
-
-  if (digits === 0) return undefined;
-  let val = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
-  if (negative && val !== 0) val = -val;
-  return val;
 }
 
 /**
@@ -100,11 +56,10 @@ export function parseNumberFromString(str: string, start: number, end: number): 
   let i = start;
   let neg = false;
   let c0 = str.charCodeAt(i);
-  if (c0 === 45) {
+  if (c0 === 45 || c0 === 43) {
     if (len === 1) return undefined;
-    neg = true;
-    i++;
-    c0 = str.charCodeAt(i);
+    neg = c0 === 45;
+    c0 = str.charCodeAt(++i);
   }
   const numStart = i;
   if (c0 >= 48 && c0 <= 57) {
@@ -122,11 +77,7 @@ export function parseNumberFromString(str: string, start: number, end: number): 
           if (fd >= 0 && fd <= 9) {
             acc = acc * 10 + fd;
           } else if (fc === 101 || fc === 69) {
-            const e1 = i + 1 < end ? str.charCodeAt(i + 1) : 0;
-            if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
-              return parseFloatValidatedString(str, start, end);
-            }
-            return undefined;
+            return parseFloatValidatedString(str, start, end);
           } else {
             return undefined;
           }
@@ -135,11 +86,7 @@ export function parseNumberFromString(str: string, start: number, end: number): 
         const val = fracDigits > 0 ? acc / POW10_F64[fracDigits]! : acc;
         return neg && val !== 0 ? -val : val;
       } else if (ch === 101 || ch === 69) {
-        const e1 = i + 1 < end ? str.charCodeAt(i + 1) : 0;
-        if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
-          return parseFloatValidatedString(str, start, end);
-        }
-        return undefined;
+        return parseFloatValidatedString(str, start, end);
       } else {
         return undefined;
       }
@@ -148,90 +95,15 @@ export function parseNumberFromString(str: string, start: number, end: number): 
     return neg && acc !== 0 ? -acc : acc;
   }
 
-  return parseNumberFallbackString(str, start, end, str.charCodeAt(start));
+  return c0 === 46 ? parseFloatValidatedString(str, start, end) : undefined;
 }
 
 function parseFloatValidatedString(str: string, start: number, end: number): number | undefined {
-  // Validate remaining exponent/digits syntax strictly (no spaces, hex, Infinity, etc.)
-  let i = start;
-  const c0 = str.charCodeAt(i);
-  if (c0 === 45 || c0 === 43) i++;
-
-  let digits = 0;
-  let hasDot = false;
-  let hasExp = false;
-  let expDigits = 0;
-
-  while (i < end) {
-    const ch = str.charCodeAt(i);
-    if (ch >= 48 && ch <= 57) {
-      if (hasExp) expDigits++;
-      else digits++;
-    } else if (ch === 46 && !hasDot && !hasExp) {
-      hasDot = true;
-    } else if ((ch === 101 || ch === 69) && !hasExp && digits > 0) {
-      hasExp = true;
-      if (i + 1 < end) {
-        const next = str.charCodeAt(i + 1);
-        if (next === 43 || next === 45) i++;
-      }
-    } else {
-      return undefined;
-    }
-    i++;
-  }
-
-  if (digits === 0 || (hasExp && expDigits === 0)) return undefined;
-  const num = Number(str.slice(start, end));
-  if (!Number.isFinite(num)) return undefined;
-  if (!hasDot && !hasExp && !Number.isSafeInteger(num)) return undefined;
-  return num === 0 ? 0 : num;
-}
-
-function parseNumberFallbackBytes(
-  bytes: Uint8Array,
-  start: number,
-  end: number,
-  b0: number
-): number | undefined {
-  let i = start;
-  const negative = b0 === 45;
-  if (negative || b0 === 43) i++;
-  if (i >= end) return undefined;
-
-  let intPart = 0;
-  let digits = 0;
-  let hasDot = false;
-  let fracDigits = 0;
-
-  while (i < end) {
-    const b = bytes[i]!;
-    if (b >= 48 && b <= 57) {
-      intPart = intPart * 10 + (b - 48);
-      digits++;
-      if (hasDot) fracDigits++;
-      if (digits > 15) {
-        return parseFloatValidatedBytes(bytes, start, end);
-      }
-      i++;
-    } else if (b === 46 && !hasDot) {
-      hasDot = true;
-      i++;
-    } else if ((b === 101 || b === 69) && digits > 0) {
-      const e1 = i + 1 < end ? bytes[i + 1]! : 0;
-      if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
-        return parseFloatValidatedBytes(bytes, start, end);
-      }
-      return undefined;
-    } else {
-      return undefined;
-    }
-  }
-
-  if (digits === 0) return undefined;
-  let val = hasDot && fracDigits > 0 ? intPart / POW10_F64[fracDigits]! : intPart;
-  if (negative && val !== 0) val = -val;
-  return val;
+  const text = str.slice(start, end);
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return undefined;
+  const num = Number(text);
+  if (!Number.isFinite(num) || (!Number.isSafeInteger(num) && !/[.eE]/.test(text))) return undefined;
+  return num || 0;
 }
 
 /**
@@ -266,11 +138,7 @@ export function parseNumberFromBytes(bytes: Uint8Array, start: number, end: numb
           if (fd >= 0 && fd <= 9) {
             acc = acc * 10 + fd;
           } else if (fb === 101 || fb === 69) {
-            const e1 = i + 1 < end ? bytes[i + 1]! : 0;
-            if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
-              return parseFloatValidatedBytes(bytes, start, end);
-            }
-            return undefined;
+            return parseFloatValidatedBytes(bytes, start, end);
           } else {
             return undefined;
           }
@@ -279,79 +147,65 @@ export function parseNumberFromBytes(bytes: Uint8Array, start: number, end: numb
         const val = fracDigits > 0 ? acc / POW10_F64[fracDigits]! : acc;
         return neg && val !== 0 ? -val : val;
       } else if (b === 101 || b === 69) {
-        const e1 = i + 1 < end ? bytes[i + 1]! : 0;
-        if (e1 === 43 || e1 === 45 || (e1 >= 48 && e1 <= 57)) {
-          return parseFloatValidatedBytes(bytes, start, end);
-        }
-        return undefined;
+        return parseFloatValidatedBytes(bytes, start, end);
       } else {
         return undefined;
       }
     }
-    if (end - numStart > 15) return parseFloatValidatedBytes(bytes, start, end);
+    if (end - numStart > 15 && !Number.isSafeInteger(acc)) return undefined;
     return neg && acc !== 0 ? -acc : acc;
   }
 
-  return parseNumberFallbackBytes(bytes, start, end, bytes[start]!);
+  return parseFloatValidatedBytes(bytes, start, end);
 }
 
 export function parseFloatValidatedBytes(bytes: Uint8Array, start: number, end: number): number | undefined {
-  let i = start;
-  const b0 = bytes[i]!;
-  if (b0 === 45 || b0 === 43) i++;
-
-  let digits = 0;
-  let hasDot = false;
-  let hasExp = false;
-  let expDigits = 0;
-
-  while (i < end) {
+  const first = bytes[start];
+  const negative = first === 45;
+  let i = negative || first === 43 ? start + 1 : start;
+  const mantissaStart = i;
+  let mantissa = 0;
+  let dot = -1;
+  for (; i < end; i++) {
     const b = bytes[i]!;
-    if (b >= 48 && b <= 57) {
-      if (hasExp) expDigits++;
-      else digits++;
-    } else if (b === 46 && !hasDot && !hasExp) {
-      hasDot = true;
-    } else if ((b === 101 || b === 69) && !hasExp && digits > 0) {
-      hasExp = true;
-      if (i + 1 < end) {
-        const next = bytes[i + 1]!;
-        if (next === 43 || next === 45) i++;
-      }
-    } else {
-      return undefined;
-    }
+    if (b >= 48 && b <= 57) mantissa = mantissa * 10 + (b - 48);
+    else if (b === 46 && dot < 0) dot = i;
+    else break;
+  }
+  if (i - mantissaStart <= (dot < 0 ? 0 : 1)) return undefined;
+
+  let scale = dot < 0 ? 0 : dot + 1 - i;
+  if (i < end) {
+    if (bytes[i] !== 101 && bytes[i] !== 69) return undefined;
     i++;
+    const minus = bytes[i] === 45;
+    if (minus || bytes[i] === 43) i++;
+    if (i >= end) return undefined;
+    let exponent = 0;
+    for (; i < end; i++) {
+      const digit = bytes[i]! - 48;
+      if (digit < 0 || digit > 9) return undefined;
+      exponent = exponent * 10 + digit;
+    }
+    scale += minus ? -exponent : exponent;
+  } else if (dot < 0 && !Number.isSafeInteger(mantissa)) {
+    return undefined;
   }
 
-  if (digits === 0 || (hasExp && expDigits === 0)) return undefined;
+  // Both operands are exact up through 10^22, so the multiply or divide
+  // rounds once, exactly like reading the original decimal literal.
+  if (mantissa <= Number.MAX_SAFE_INTEGER && scale >= -22 && scale <= 22) {
+    const num = scale < 0 ? mantissa / POW10_F64[-scale]! : mantissa * POW10_F64[scale]!;
+    return negative && num !== 0 ? -num : num;
+  }
   const num = Number(ASCII_DECODER.decode(bytes.subarray(start, end)));
-  if (!Number.isFinite(num)) return undefined;
-  if (!hasDot && !hasExp && !Number.isSafeInteger(num)) return undefined;
-  return num === 0 ? 0 : num;
+  return Number.isFinite(num) ? num || 0 : undefined;
 }
 
 export function parseBooleanFromString(str: string, start: number, end: number): boolean | undefined {
   const len = end - start;
-  if (
-    len === 4 &&
-    str.charCodeAt(start) === 116 &&
-    str.charCodeAt(start + 1) === 114 &&
-    str.charCodeAt(start + 2) === 117 &&
-    str.charCodeAt(start + 3) === 101
-  ) {
-    return true;
-  }
-  if (
-    len === 5 &&
-    str.charCodeAt(start) === 102 &&
-    str.charCodeAt(start + 1) === 97 &&
-    str.charCodeAt(start + 2) === 108 &&
-    str.charCodeAt(start + 3) === 115 &&
-    str.charCodeAt(start + 4) === 101
-  ) {
-    return false;
-  }
+  if (len === 4 && str.startsWith("true", start)) return true;
+  if (len === 5 && str.startsWith("false", start)) return false;
   return undefined;
 }
 
