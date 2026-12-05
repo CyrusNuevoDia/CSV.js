@@ -239,3 +239,7 @@
 "Bun 1.4.5 (JavaScriptCore)","customers-100000.csv",17317579,"encode",true,"","csv",71.5,230.929,190.47
 "Bun 1.4.5 (JavaScriptCore)","customers-100000.csv",17317579,"encode",true,"","fast-csv",97.6,169.248,194.58
 "Bun 1.4.5 (JavaScriptCore)","customers-100000.csv",17317579,"encode",true,"","nodejs-polars",64,258.146,199.78
+"Bun 1.4.5 (JavaScriptCore)","customers-100000.csv",17317579,"columnar",true,true,"supacsv/parallel",5208.1,3.17,141.2
+"Bun 1.4.5 (JavaScriptCore)","customers-100000.csv",17317579,"columnar",true,true,"nodejs-polars",3971.2,4.16,49.4
+"Bun 1.4.5 (JavaScriptCore)","customers-1000000.csv",173174809,"columnar",true,true,"supacsv/parallel",6303.6,26.2,613.6
+"Bun 1.4.5 (JavaScriptCore)","customers-1000000.csv",173174809,"columnar",true,true,"nodejs-polars",4082.9,40.45,352.1

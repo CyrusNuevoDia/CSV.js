@@ -216,3 +216,7 @@
 "Node v26.14.0 (V8)","customers-100000.csv",17317579,"encode",true,"","csv",68.3,241.855,137.17
 "Node v26.14.0 (V8)","customers-100000.csv",17317579,"encode",true,"","fast-csv",69.4,238.017,109.17
 "Node v26.14.0 (V8)","customers-100000.csv",17317579,"encode",true,"","nodejs-polars",47.9,344.896,183.13
+"Node v26.14.0 (V8)","customers-100000.csv",17317579,"columnar",true,true,"supacsv/parallel",4718.8,3.5,147.9
+"Node v26.14.0 (V8)","customers-100000.csv",17317579,"columnar",true,true,"nodejs-polars",3935.7,4.2,50.2
+"Node v26.14.0 (V8)","customers-1000000.csv",173174809,"columnar",true,true,"supacsv/parallel",7282.0,22.68,651.8
+"Node v26.14.0 (V8)","customers-1000000.csv",173174809,"columnar",true,true,"nodejs-polars",3771.4,43.79,470

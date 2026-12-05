@@ -857,7 +857,7 @@ function generateFromRuntimeCsv(rt: "bun" | "node", rtTitle: string): void {
       const label = String(r.parser);
       if (seen.has(label)) continue;
       seen.add(label);
-      const isOurs = label === "supacsv";
+      const isOurs = label === "supacsv" || label === "supacsv/parallel";
       pts.push({
         key: label,
         label,
@@ -876,29 +876,29 @@ function generateFromRuntimeCsv(rt: "bun" | "node", rtTitle: string): void {
       points: pickPoints("parse", "iris.csv", true, false),
     },
     {
-      title: "titanic.csv (small, quoted)",
-      subtitle: "59 KB · 891 rows · objects (strings)",
-      points: pickPoints("parse", "titanic.csv", true, false),
-    },
-    {
       title: "diamonds.csv (medium)",
       subtitle: "2.7 MB · 53,940 rows · objects (strings)",
       points: pickPoints("parse", "diamonds.csv", true, false),
     },
     {
       title: "customers-100k.csv (large)",
-      subtitle: "16.9 MB · 100,000 rows · objects (strings)",
+      subtitle: "16.5 MB · 100,000 rows · objects (strings)",
       points: pickPoints("parse", "customers-100000.csv", true, false),
-    },
-    {
-      title: "customers-1M.csv (streamed)",
-      subtitle: "165 MB · 1M rows · streamed",
-      points: pickPoints("stream", "customers-1000000.csv", true, false),
     },
     {
       title: "customers-10M.csv (streamed)",
       subtitle: "1.65 GB · 10M rows · streamed (d3-dsv & neat-csv OOM)",
       points: pickPoints("stream", "customers-10000000.csv", true, false),
+    },
+    {
+      title: "customers-100k.csv (columnar)",
+      subtitle: "16.5 MB · 100,000 rows · parallel columnar",
+      points: pickPoints("columnar", "customers-100000.csv", true, true),
+    },
+    {
+      title: "customers-1M.csv (columnar)",
+      subtitle: "165 MB · 1M rows · parallel columnar",
+      points: pickPoints("columnar", "customers-1000000.csv", true, true),
     },
   ];
 
