@@ -1,6 +1,6 @@
 /**
- * Generates the inline WebAssembly SIMD128 structural scanner + columnar packer
- * module bytes and writes `src/parse/wasm-simd-bytes.ts` (zero external WABT/Rust dependencies).
+ * Generates the WebAssembly SIMD128 structural scanner, columnar packer, and
+ * encoder without an external compiler. The packer imports the scanner's memory.
  *
  * Linear memory layout (24 pages initial = 1.5 MiB, max 48 pages = 3.0 MiB):
  * - Byte 0 (i32): hasNonAscii (0 or non-zero bitmask if any byte >= 0x80)
@@ -12,12 +12,13 @@
  * - Byte 262208..1310847: structural tape Uint32Array (up to 262,144 events + 64B tail padding)
  * - Byte 1310848..1314943: one non-ASCII flag per 64-byte input block
  * - Byte 1314944..1315199: structural kind lookup indexed by byte
- * - Byte 1315200..1315327: POW10 f64[16] lookup (1..1e15)
- * - Byte 1315336..1317127: per-column packChunk metadata (up to 64 columns)
- * - Byte 1317128..3145727: dynamic columnar scratch arena (~1.74 MiB, enabled after grow to 48 pages)
+ * - Byte 1315200..1315383: POW10 f64[23] lookup (1..1e22)
+ * - Byte 1315392..1322559: per-column packChunk metadata (up to 256 columns)
+ * - Byte 1322560..3145727: dynamic columnar scratch arena (enabled after grow to 48 pages)
  *
  * Exported functions:
  *   scan(len: i32, delim: i32) -> eventCount: i32
+ *   castTags(eventCount: i32) writes signed cast tags immediately after the tape
  *   packChunk(k, p0, eventCount, chunkLen, inputColCount, outColCount, maxRows, boolBitOffset) -> rowsDone: i32
  */
 import fs from "node:fs";
@@ -118,9 +119,12 @@ const OP_I32_CTZ = 0x68;
 const OP_I32_ADD = 0x6a;
 const OP_I32_SUB = 0x6b;
 const OP_I32_MUL = 0x6c;
+const OP_I32_DIV_U = 0x6e;
+const OP_I32_REM_U = 0x70;
 const OP_I32_AND = 0x71;
 const OP_I32_OR = 0x72;
 const OP_I32_XOR = 0x73;
+const OP_I32_SHR_S = 0x75;
 const OP_I32_SHL = 0x74;
 const OP_I32_SHR_U = 0x76;
 const OP_I64_CTZ = 0x7a;
@@ -162,6 +166,7 @@ export const NON_ASCII_MAP_OFFSET = TAPE_OFFSET + CHUNK_SIZE * 4 + 64;
 const KIND_OFFSET = NON_ASCII_MAP_OFFSET + (CHUNK_SIZE >>> 6);
 export const POW10_OFFSET = KIND_OFFSET + 256; // 1315200 (8B aligned)
 export const PACK_MAX_COLS = 256;
+const PACK_STRING_PADDING = 32;
 export const COL_MAP_OFFSET = POW10_OFFSET + 192; // 1315392 (8B aligned, 23*8=184B POW10)
 export const COL_MODE_OFFSET = COL_MAP_OFFSET + PACK_MAX_COLS * 4;
 export const COL_DATA_PTR_OFFSET = COL_MODE_OFFSET + PACK_MAX_COLS * 4;
@@ -169,7 +174,7 @@ export const COL_OFFS_PTR_OFFSET = COL_DATA_PTR_OFFSET + PACK_MAX_COLS * 4;
 export const COL_STR_END_OFFSET = COL_OFFS_PTR_OFFSET + PACK_MAX_COLS * 4;
 export const COL_STR_POS_OFFSET = COL_STR_END_OFFSET + PACK_MAX_COLS * 4;
 export const COL_STR_BASE_OFFSET = COL_STR_POS_OFFSET + PACK_MAX_COLS * 4;
-export const SCRATCH_OFFSET = COL_STR_BASE_OFFSET + PACK_MAX_COLS * 4; // 1317128 (8B aligned)
+export const SCRATCH_OFFSET = COL_STR_BASE_OFFSET + PACK_MAX_COLS * 4;
 export const INITIAL_PAGES = 24;
 export const MAX_PAGES = 48;
 
@@ -661,6 +666,80 @@ function buildScanFuncBody(): number[] {
   ];
 }
 
+// The ASCII callback reader uses one signed tag per structural event. A
+// nonnegative tag is the value of a short unsigned integer, -1 means slice
+// the text, and -2 delegates to the regular boolean/number parser. An opening
+// quote always gets -1 so a quoted "42" stays a string.
+function buildCastTagsBody(): number[] {
+  const count = 0, output = 1, index = 2, start = 3, end = 4;
+  const event = 5, ch = 6, pos = 7, integer = 8, tag = 9;
+  const get = (local: number) => [OP_LOCAL_GET, local];
+  const set = (local: number) => [OP_LOCAL_SET, local];
+  const value = (n: number) => [OP_I32_CONST, ...sleb(n)];
+  const byteAt = (local: number) => [...get(local), OP_I32_LOAD8_U, 0, ...uleb(INPUT_OFFSET)];
+  const next = (local: number) => [...get(local), ...value(1), OP_I32_ADD, ...set(local)];
+  const length = [...get(end), ...get(start), OP_I32_SUB];
+  const readDigits = (accumulate: boolean) => [
+    OP_BLOCK, VOID, OP_LOOP, VOID,
+      ...get(pos), ...get(end), OP_I32_GE_U, OP_BR_IF, 1,
+      ...byteAt(pos), ...value(48), OP_I32_SUB, OP_LOCAL_TEE, ch,
+      ...value(9), OP_I32_GT_U, OP_BR_IF, 1,
+      ...(accumulate ? [...get(integer), ...value(10), OP_I32_MUL, ...get(ch), OP_I32_ADD, ...set(integer)] : []),
+      ...next(pos), OP_BR, 0,
+    OP_END, OP_END,
+  ];
+
+  return [
+    1, 9, TYPE_I32,
+    ...get(count), ...value(2), OP_I32_SHL, ...value(TAPE_OFFSET), OP_I32_ADD, ...set(output),
+    OP_BLOCK, VOID, OP_LOOP, VOID,
+      ...get(index), ...get(count), OP_I32_GE_U, OP_BR_IF, 1,
+      ...get(index), ...value(2), OP_I32_SHL, OP_I32_LOAD, 2, ...uleb(TAPE_OFFSET),
+      OP_LOCAL_TEE, event, ...value(2), OP_I32_SHR_U, ...set(end),
+      ...value(-1), ...set(tag),
+      OP_BLOCK, VOID,
+        ...get(event), ...value(3), OP_I32_AND, ...value(3), OP_I32_EQ, OP_BR_IF, 0,
+        ...get(start), ...get(end), OP_I32_GE_U, OP_BR_IF, 0,
+        ...byteAt(start), OP_LOCAL_TEE, ch, ...value(57), OP_I32_GT_U,
+        OP_IF, VOID,
+          // Most text fields leave here after one byte. Only a four-byte
+          // 't...' or five-byte 'f...' needs the full boolean comparison.
+          ...get(ch), ...value(116), OP_I32_EQ, ...length, ...value(4), OP_I32_EQ, OP_I32_AND,
+          ...get(ch), ...value(102), OP_I32_EQ, ...length, ...value(5), OP_I32_EQ, OP_I32_AND,
+          OP_I32_OR, OP_IF, VOID, ...value(-2), ...set(tag), OP_END,
+          OP_BR, 1,
+        OP_END,
+        ...get(start), ...set(pos), ...value(0), ...set(integer),
+        ...get(ch), ...value(43), OP_I32_EQ, ...get(ch), ...value(45), OP_I32_EQ, OP_I32_OR,
+        OP_IF, VOID, ...next(pos), OP_END,
+        ...readDigits(true),
+        ...get(pos), ...get(end), OP_I32_EQ,
+        OP_IF, VOID,
+          // A sign or more than nine digits needs the shared precision rules.
+          ...value(-2), ...set(tag),
+          ...length, ...value(9), OP_I32_LE_U, ...byteAt(start), ...value(48), OP_I32_GE_U,
+          OP_I32_AND, OP_IF, VOID, ...get(integer), ...set(tag), OP_END,
+          OP_BR, 1,
+        OP_END,
+        ...byteAt(pos), OP_LOCAL_TEE, ch, ...value(46), OP_I32_EQ,
+        OP_IF, VOID,
+          ...next(pos), ...readDigits(false),
+          ...get(pos), ...get(end), OP_I32_EQ,
+          OP_IF, VOID, ...value(-2), ...set(tag), OP_BR, 2, OP_END,
+          ...byteAt(pos), ...set(ch),
+        OP_END,
+        ...get(ch), ...value(32), OP_I32_OR, ...value(101), OP_I32_EQ,
+        OP_IF, VOID, ...value(-2), ...set(tag), OP_END,
+      OP_END,
+      ...get(output), ...get(index), ...value(2), OP_I32_SHL, OP_I32_ADD,
+      ...get(tag), OP_I32_STORE, 2, 0,
+      ...get(end), ...value(1), OP_I32_ADD, ...set(start),
+      ...next(index), OP_BR, 0,
+    OP_END, OP_END,
+    OP_END,
+  ];
+}
+
 function buildPackChunkFuncBody(): number[] {
   // Params:
   //   0: k
@@ -736,6 +815,98 @@ function buildPackChunkFuncBody(): number[] {
   const localGet = (idx: number) => push(OP_LOCAL_GET, ...uleb(idx));
   const localSet = (idx: number) => push(OP_LOCAL_SET, ...uleb(idx));
   const localTee = (idx: number) => push(OP_LOCAL_TEE, ...uleb(idx));
+
+  const emitPrepareString = () => {
+    localGet(22);
+    localGet(21);
+    push(OP_I32_SUB);
+    localSet(26); // len
+
+    localGet(40);
+    push(OP_I32_LOAD, 0x02, ...uleb(COL_STR_POS_OFFSET));
+    localTee(27); // dst
+    localGet(26);
+    push(OP_I32_ADD);
+    localTee(28); // newDst
+    localGet(40);
+    push(OP_I32_LOAD, 0x02, ...uleb(COL_STR_END_OFFSET));
+    push(OP_I32_GT_U);
+    push(OP_IF, VOID);
+    i32Const(1);
+    localSet(41);
+    push(OP_BR, 4); // both callers are two conditionals inside the column loop
+    push(OP_END);
+  };
+
+  const emitUnescapedStringCopy = () => {
+    // Copy the first two vectors without a length branch. Arena padding makes
+    // speculative stores safe even for empty strings. Only logical bytes leave WASM.
+    const emitCopyVector = (offset: number) => {
+      localGet(27);
+      localGet(29);
+      push(SIMD, V128_LOAD, 0x00, ...uleb(offset));
+      push(SIMD, V128_STORE, 0x00, ...uleb(offset));
+    };
+    for (let offset = 0; offset < PACK_STRING_PADDING; offset += 16) {
+      emitCopyVector(offset);
+    }
+    localGet(26);
+    i32Const(PACK_STRING_PADDING);
+    push(OP_I32_GT_U, OP_IF, VOID);
+    localGet(26);
+    i32Const(PACK_STRING_PADDING);
+    push(OP_I32_SUB);
+    localSet(30);
+    push(OP_LOOP, VOID);
+    emitCopyVector(PACK_STRING_PADDING);
+    localGet(27);
+    i32Const(16);
+    push(OP_I32_ADD);
+    localSet(27);
+    localGet(29);
+    i32Const(16);
+    push(OP_I32_ADD);
+    localSet(29);
+    localGet(30);
+    i32Const(16);
+    push(OP_I32_SUB);
+    localTee(30);
+    i32Const(0);
+    push(OP_I32_GT_S, OP_BR_IF, 0);
+    push(OP_END, OP_END);
+  };
+
+  const emitFinishString = () => {
+    // colStrPos[outC] = newDst
+    localGet(40);
+    localGet(28);
+    push(OP_I32_STORE, 0x02, ...uleb(COL_STR_POS_OFFSET));
+
+    // colOffsPtr[outC][(rowsDone + 1) << 2] = newDst + (colStrBase[outC] - colDataPtr[outC])
+    localGet(40);
+    push(OP_I32_LOAD, 0x02, ...uleb(COL_OFFS_PTR_OFFSET));
+    localGet(8);
+    i32Const(1);
+    push(OP_I32_ADD);
+    i32Const(2);
+    push(OP_I32_SHL);
+    push(OP_I32_ADD);
+    localGet(28);
+    localGet(40);
+    push(OP_I32_LOAD, 0x02, ...uleb(COL_STR_BASE_OFFSET));
+    push(OP_I32_ADD);
+    push(OP_I32_STORE, 0x02, 0x00);
+  };
+
+  const emitPlainString = () => {
+    emitPrepareString();
+    localGet(21);
+    i32Const(INPUT_OFFSET);
+    push(OP_I32_ADD);
+    localSet(29);
+    emitUnescapedStringCopy();
+    emitFinishString();
+  };
 
   // Helper to emit shared IEEE-754 float parser [fStart(21), fEnd(22)) -> fval(57) and store to colDataPtr[tmp40]
   const emitParseF64AndStore = (abortDepth: number) => {
@@ -1512,6 +1683,26 @@ function buildPackChunkFuncBody(): number[] {
   i32Const(2);
   push(OP_I32_EQ);
   push(OP_IF, VOID);
+  // An identity-mapped string needs no per-cell source map or mode lookup.
+  // Only the first 32 source indices have distinct bits.
+  localGet(4);
+  i32Const(32);
+  push(OP_I32_LE_U);
+  localGet(11);
+  localGet(4);
+  push(OP_I32_LT_U, OP_I32_AND);
+  localGet(40);
+  push(OP_I32_LOAD, 0x02, ...uleb(COL_MAP_OFFSET));
+  localGet(11);
+  push(OP_I32_EQ, OP_I32_AND);
+  push(OP_IF, VOID);
+  localGet(60);
+  i32Const(1);
+  localGet(11);
+  push(OP_I32_SHL, OP_I32_OR);
+  localSet(60);
+  push(OP_END);
+
   // mode === 2 (STR): colStrPos[colIdx] = colDataPtr[colIdx]; colStrBase[colIdx] -= colDataPtr[colIdx]
   localGet(40);
   localGet(40);
@@ -1610,6 +1801,64 @@ function buildPackChunkFuncBody(): number[] {
   localGet(4);
   push(OP_I32_GE_U, OP_BR_IF, 1);
 
+  // Copy adjacent identity-mapped strings together when both tape events are
+  // delimiters. A quote, a row ending, or an incomplete pair takes the scalar path.
+  localGet(11);
+  i32Const(2);
+  push(OP_I32_ADD);
+  localGet(12);
+  push(OP_I32_LE_U);
+  localGet(60);
+  localGet(11);
+  push(OP_I32_SHR_U);
+  i32Const(3);
+  push(OP_I32_AND);
+  i32Const(3);
+  push(OP_I32_EQ, OP_I32_AND);
+  localGet(0);
+  i32Const(2);
+  push(OP_I32_ADD);
+  localGet(2);
+  push(OP_I32_LE_U, OP_I32_AND);
+  push(OP_IF, VOID);
+  localGet(0);
+  i32Const(2);
+  push(OP_I32_SHL);
+  localTee(44); // address of the first tape event, relative to TAPE_OFFSET
+  push(OP_I64_LOAD, 0x02, ...uleb(TAPE_OFFSET));
+  i64Const(0x3_0000_0003n);
+  push(OP_I64_AND);
+  i64Const(0);
+  push(OP_I64_EQ, OP_IF, VOID);
+  for (let cell = 0; cell < 2; cell++) {
+    localGet(1);
+    localSet(21);
+    localGet(44);
+    push(OP_I32_LOAD, 0x02, ...uleb(TAPE_OFFSET + cell * 4));
+    i32Const(2);
+    push(OP_I32_SHR_U);
+    localTee(22);
+    i32Const(1);
+    push(OP_I32_ADD);
+    localSet(1);
+    localGet(11);
+    i32Const(cell);
+    push(OP_I32_ADD);
+    i32Const(2);
+    push(OP_I32_SHL);
+    localSet(40);
+    emitPlainString();
+  }
+  localGet(0);
+  i32Const(2);
+  push(OP_I32_ADD);
+  localSet(0);
+  localGet(11);
+  i32Const(2);
+  push(OP_I32_ADD);
+  localSet(11);
+  push(OP_BR, 2, OP_END, OP_END);
+
   // if (k >= eventCount) { aborted = 1; break colLoop; }
   localGet(0);
   localGet(2);
@@ -1646,9 +1895,6 @@ function buildPackChunkFuncBody(): number[] {
   localSet(21);
   localGet(16);
   localSet(22);
-  i32Const(0);
-  localTee(23);
-  localSet(45);
   localGet(16);
   i32Const(1);
   push(OP_I32_ADD);
@@ -1657,8 +1903,27 @@ function buildPackChunkFuncBody(): number[] {
   i32Const(1);
   push(OP_I32_ADD);
   localSet(0);
+  localGet(60);
+  i32Const(1);
+  localGet(11);
+  push(OP_I32_SHL, OP_I32_AND);
+  push(OP_IF, VOID);
+  localGet(11);
+  i32Const(2);
+  push(OP_I32_SHL);
+  localSet(40);
+  emitPlainString();
+  localGet(11);
+  i32Const(1);
+  push(OP_I32_ADD);
+  localSet(11);
+  push(OP_BR, 2); // continue the column loop
+  push(OP_END);
+
   i32Const(0);
-  localSet(13);
+  localTee(13);
+  localTee(23);
+  localSet(45);
   push(OP_ELSE);
   // if (ek === 3) { ... } else { ... }
   localGet(15);
@@ -1880,7 +2145,7 @@ function buildPackChunkFuncBody(): number[] {
   push(OP_IF, VOID);
   i32Const(1);
   localSet(41);
-  push(OP_BR, 5);
+  push(OP_BR, 4); // exit colBlock so the scalar reader retries the short row
   push(OP_END);
   localGet(15);
   i32Const(1);
@@ -1892,7 +2157,7 @@ function buildPackChunkFuncBody(): number[] {
   push(OP_IF, VOID);
   i32Const(1);
   localSet(41);
-  push(OP_BR, 5);
+  push(OP_BR, 4); // same exit for an extra delimiter after the expected last field
   push(OP_END);
 
   localGet(1);
@@ -1948,25 +2213,7 @@ function buildPackChunkFuncBody(): number[] {
   push(OP_I32_EQ);
   push(OP_IF, VOID);
   // ===== MODE_STR =====
-  localGet(22);
-  localGet(21);
-  push(OP_I32_SUB);
-  localSet(26); // len
-
-  localGet(40);
-  push(OP_I32_LOAD, 0x02, ...uleb(COL_STR_POS_OFFSET));
-  localTee(27); // dst
-  localGet(26);
-  push(OP_I32_ADD);
-  localTee(28); // newDst
-  localGet(40);
-  push(OP_I32_LOAD, 0x02, ...uleb(COL_STR_END_OFFSET));
-  push(OP_I32_GT_U);
-  push(OP_IF, VOID);
-  i32Const(1);
-  localSet(41);
-  push(OP_BR, 4); // break colLoop (0=if, 1=modeIf, 2=outCIf, 3=loop, 4=block)
-  push(OP_END);
+  emitPrepareString();
 
   localGet(26);
   i32Const(0);
@@ -2083,74 +2330,11 @@ function buildPackChunkFuncBody(): number[] {
   localGet(27);
   localSet(28); // newDst = dst
   push(OP_ELSE);
-  // Fast unescaped copy: SIMD v128 (safe with 16B tail slack)
-  localGet(26);
-  i32Const(16);
-  push(OP_I32_LE_U);
-  push(OP_IF, VOID);
-  localGet(27);
-  localGet(29);
-  push(SIMD, V128_LOAD, 0x00, 0x00);
-  push(SIMD, V128_STORE, 0x00, 0x00);
-  push(OP_ELSE);
-  localGet(26);
-  localSet(30); // rem
-
-  push(OP_BLOCK, VOID);
-  push(OP_LOOP, VOID);
-  localGet(30);
-  i32Const(16);
-  push(OP_I32_LT_U, OP_BR_IF, 1);
-  localGet(27);
-  localGet(29);
-  push(SIMD, V128_LOAD, 0x00, 0x00);
-  push(SIMD, V128_STORE, 0x00, 0x00);
-  localGet(27);
-  i32Const(16);
-  push(OP_I32_ADD);
-  localSet(27);
-  localGet(29);
-  i32Const(16);
-  push(OP_I32_ADD);
-  localSet(29);
-  localGet(30);
-  i32Const(16);
-  push(OP_I32_SUB);
-  localSet(30);
-  push(OP_BR, 0);
-  push(OP_END);
-  push(OP_END);
-
-  localGet(30);
-  push(OP_IF, VOID);
-  localGet(27);
-  localGet(29);
-  push(SIMD, V128_LOAD, 0x00, 0x00);
-  push(SIMD, V128_STORE, 0x00, 0x00);
-  push(OP_END);
-  push(OP_END); // end len <= 16 else
+  emitUnescapedStringCopy();
   push(OP_END); // end hasEscaped else
   push(OP_END); // end if len > 0
 
-  // colStrPos[outC] = newDst
-  localGet(40);
-  localGet(28);
-  push(OP_I32_STORE, 0x02, ...uleb(COL_STR_POS_OFFSET));
-
-  // colOffsPtr[outC][(rowsDone + 1) << 2] = newDst + (colStrBase[outC] - colDataPtr[outC])
-  localGet(40);
-  push(OP_I32_LOAD, 0x02, ...uleb(COL_OFFS_PTR_OFFSET));
-  localGet(8);
-  i32Const(1);
-  push(OP_I32_ADD);
-  i32Const(2);
-  push(OP_I32_SHL);
-  push(OP_I32_ADD);
-  localGet(28);
-  localGet(40);
-  push(OP_I32_LOAD, 0x02, ...uleb(COL_STR_BASE_OFFSET));
-  push(OP_I32_ADD);
-  push(OP_I32_STORE, 0x02, 0x00);
+  emitFinishString();
 
   push(OP_ELSE);
   localGet(25);
@@ -2295,7 +2479,7 @@ function buildPackChunkFuncBody(): number[] {
   push(OP_END);
 
   return [
-    ...uleb(4), // 4 local groups
+    ...uleb(5), // 5 local groups
     ...uleb(47), // locals 8..54 = 47 i32s
     TYPE_I32,
     ...uleb(2), // locals 55..56 = 2 i64s
@@ -2304,6 +2488,8 @@ function buildPackChunkFuncBody(): number[] {
     TYPE_F64,
     ...uleb(2), // locals 58..59 = 2 v128s
     TYPE_V128,
+    ...uleb(1), // local 60 = bitmap of identity-mapped string columns
+    TYPE_I32,
     ...code,
   ];
 }
@@ -3035,124 +3221,180 @@ function buildPackAllF64FuncBody(): number[] {
   ];
 }
 
-export function buildWasmModule(): Uint8Array {
+const WASM_HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+function buildScannerModule(): Uint8Array {
   const scanBody = buildScanFuncBody();
+  const castTagsBody = buildCastTagsBody();
+
+  return new Uint8Array([
+    ...WASM_HEADER,
+    ...section(1, [2, 0x60, 2, TYPE_I32, TYPE_I32, 1, TYPE_I32, 0x60, 1, TYPE_I32, 0]),
+    ...section(3, [2, 0, 1]),
+    ...section(5, [1, 0x01, ...uleb(INITIAL_PAGES), ...uleb(MAX_PAGES)]),
+    ...section(7, [
+      3,
+      ...strBytes("memory"), 0x02, 0,
+      ...strBytes("scan"), 0x00, 0,
+      ...strBytes("castTags"), 0x00, 1,
+    ]),
+    ...section(10, [
+      2,
+      ...uleb(scanBody.length), ...scanBody,
+      ...uleb(castTagsBody.length), ...castTagsBody,
+    ]),
+  ]);
+}
+
+function buildPackerModule(): Uint8Array {
   const packBody = buildPackChunkFuncBody();
   const packAllF64Body = buildPackAllF64FuncBody();
 
-  // Type section:
-  //   0: (i32, i32) -> i32
-  //   1: (8 x i32) -> i32
-  //   2: (i32, i32) -> f64
-  //   3: (5 x i32) -> i32
   const typeSection = section(1, [
-    ...uleb(4),
-    0x60,
-    ...uleb(2),
-    TYPE_I32,
-    TYPE_I32,
-    ...uleb(1),
-    TYPE_I32,
-    0x60,
-    ...uleb(8),
-    TYPE_I32,
-    TYPE_I32,
-    TYPE_I32,
-    TYPE_I32,
-    TYPE_I32,
-    TYPE_I32,
-    TYPE_I32,
-    TYPE_I32,
-    ...uleb(1),
-    TYPE_I32,
-    0x60,
-    ...uleb(2),
-    TYPE_I32,
-    TYPE_I32,
-    ...uleb(1),
-    TYPE_F64,
-    0x60,
-    ...uleb(5),
-    TYPE_I32,
-    TYPE_I32,
-    TYPE_I32,
-    TYPE_I32,
-    TYPE_I32,
-    ...uleb(1),
-    TYPE_I32,
+    3,
+    0x60, 2, TYPE_I32, TYPE_I32, 1, TYPE_F64,
+    0x60, 8, ...Array<number>(8).fill(TYPE_I32), 1, TYPE_I32,
+    0x60, 5, ...Array<number>(5).fill(TYPE_I32), 1, TYPE_I32,
   ]);
   const importSection = section(2, [
-    ...uleb(1),
-    ...strBytes("env"),
-    ...strBytes("parseF64Slow"),
-    0x00,
-    ...uleb(2),
+    2,
+    // This callback remains function index 0 in both packer bodies.
+    ...strBytes("env"), ...strBytes("parseF64Slow"), 0x00, 0,
+    ...strBytes("env"), ...strBytes("memory"), 0x02, 0x01, ...uleb(INITIAL_PAGES), ...uleb(MAX_PAGES),
   ]);
-  const funcSection = section(3, [...uleb(3), ...uleb(0), ...uleb(1), ...uleb(3)]);
-  // Memory: initial 24 pages (1.5 MiB), max 48 pages (3.0 MiB)
-  const memSection = section(5, [...uleb(1), 0x01, ...uleb(INITIAL_PAGES), ...uleb(MAX_PAGES)]);
   const exportSection = section(7, [
-    ...uleb(4),
-    ...strBytes("memory"),
-    0x02,
-    ...uleb(0),
-    ...strBytes("scan"),
-    0x00,
-    ...uleb(1),
-    ...strBytes("packChunk"),
-    0x00,
-    ...uleb(2),
-    ...strBytes("packAllF64"),
-    0x00,
-    ...uleb(3),
+    2,
+    ...strBytes("packChunk"), 0x00, 1,
+    ...strBytes("packAllF64"), 0x00, 2,
   ]);
   const codeSection = section(10, [
-    ...uleb(3),
-    ...uleb(scanBody.length),
-    ...scanBody,
-    ...uleb(packBody.length),
-    ...packBody,
-    ...uleb(packAllF64Body.length),
-    ...packAllF64Body,
+    2,
+    ...uleb(packBody.length), ...packBody,
+    ...uleb(packAllF64Body.length), ...packAllF64Body,
   ]);
 
   return new Uint8Array([
-    0x00, 0x61, 0x73, 0x6d,
-    0x01, 0x00, 0x00, 0x00,
+    ...WASM_HEADER,
     ...typeSection,
     ...importSection,
-    ...funcSection,
-    ...memSection,
+    ...section(3, [2, 1, 2]),
     ...exportSection,
     ...codeSection,
   ]);
 }
 
+// Encode a page of quote-free ASCII cells. JS checks that the input and output
+// each have 16 bytes of padding so even the final short copy can use a v128.
+function buildEncodeModule(): Uint8Array {
+  const [src, dst, meta, rows, width, delim, crlf, col, flags, len, copied] =
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
+  const get = (i: number) => [OP_LOCAL_GET, i];
+  const set = (i: number) => [OP_LOCAL_SET, i];
+  const k = (i: number) => [OP_I32_CONST, ...sleb(i)];
+  const add = (i: number, value: number[]) => [...get(i), ...value, OP_I32_ADD, ...set(i)];
+  const put = (byte: number[]) => [...get(dst), ...byte, OP_I32_STORE8, 0, 0, ...add(dst, k(1))];
+  const quote = [...get(dst), ...k(34), OP_I32_STORE8, 0, 0, ...add(dst, get(flags))];
+  const body = [
+    1, 4, TYPE_I32,
+    OP_LOOP, VOID,
+      ...get(crlf), OP_IF, VOID, ...put(k(13)), OP_END, ...put(k(10)),
+      ...k(0), ...set(col),
+      OP_LOOP, VOID,
+        ...get(meta), OP_I32_LOAD, 2, 0, ...set(flags), ...add(meta, k(4)),
+        ...get(flags), ...k(32), OP_I32_GE_S, OP_IF, VOID,
+          ...get(flags), ...k(32), OP_I32_SUB, ...set(flags),
+          ...get(dst), ...k(10), OP_I32_ADD, ...set(copied),
+          OP_LOOP, VOID,
+            ...add(copied, k(-1)),
+            ...get(copied), ...get(flags), ...k(10), OP_I32_REM_U, ...k(48), OP_I32_ADD, OP_I32_STORE8, 0, 0,
+            ...get(flags), ...k(10), OP_I32_DIV_U, OP_LOCAL_TEE, flags, OP_BR_IF, 0,
+          OP_END,
+          ...get(dst), ...get(copied), SIMD, V128_LOAD, 0, 0, SIMD, V128_STORE, 0, 0,
+          ...add(dst, [...get(dst), ...k(10), OP_I32_ADD, ...get(copied), OP_I32_SUB]),
+        OP_ELSE,
+          ...get(flags), ...get(flags), ...k(31), OP_I32_SHR_S, OP_I32_XOR, ...set(len),
+          ...get(flags), ...k(31), OP_I32_SHR_U, ...set(flags), ...quote,
+          ...get(dst), ...get(src), SIMD, V128_LOAD, 0, 0, SIMD, V128_STORE, 0, 0,
+          ...get(len), ...k(16), OP_I32_GT_U, OP_IF, VOID,
+            ...get(dst), ...get(src), SIMD, V128_LOAD, 0, 16, SIMD, V128_STORE, 0, 16,
+            ...get(len), ...k(32), OP_I32_GT_U, OP_IF, VOID,
+              ...k(32), ...set(copied),
+              OP_LOOP, VOID,
+                ...get(dst), ...get(copied), OP_I32_ADD,
+                ...get(src), ...get(copied), OP_I32_ADD, SIMD, V128_LOAD, 0, 0, SIMD, V128_STORE, 0, 0,
+                ...add(copied, k(16)), ...get(copied), ...get(len), OP_I32_LT_U, OP_BR_IF, 0,
+              OP_END,
+            OP_END,
+          OP_END,
+          ...add(src, get(len)), ...add(dst, get(len)), ...quote,
+        OP_END,
+        ...put(get(delim)),
+        ...add(col, k(1)), ...get(col), ...get(width), OP_I32_LT_U, OP_BR_IF, 0,
+      OP_END,
+      ...add(dst, k(-1)), ...add(rows, k(-1)), ...get(rows), OP_BR_IF, 0,
+    OP_END,
+    ...get(dst), OP_END,
+  ];
+  return new Uint8Array([
+    ...WASM_HEADER,
+    ...section(1, [1, 0x60, 7, ...Array<number>(7).fill(TYPE_I32), 1, TYPE_I32]),
+    ...section(3, [1, 0]),
+    ...section(5, [1, 1, 8, 8]),
+    ...section(7, [2, ...strBytes("memory"), 2, 0, ...strBytes("encode"), 0, 0]),
+    ...section(10, [1, ...uleb(body.length), ...body]),
+  ]);
+}
+
 if (import.meta.main) {
-  const bytes = buildWasmModule();
-  const valid = WebAssembly.validate(bytes);
-  if (!valid) {
-    throw new Error("Generated WASM failed WebAssembly.validate!");
-  }
-  const outPath = path.join(import.meta.dir, "..", "src", "parse", "wasm-simd-bytes.ts");
-  const hexArray = Array.from(bytes, (b) => b.toString()).join(",");
-  const content = `// Auto-generated by scripts/gen-wasm.ts (${bytes.length} bytes). Do not edit manually.
-export const WASM_INPUT_OFFSET = ${INPUT_OFFSET};
+  const kernels = [
+    {
+      path: "parse/wasm-simd-bytes.ts",
+      name: "createWASMScannerBytes",
+      bytes: buildScannerModule(),
+      constants: `export const WASM_INPUT_OFFSET = ${INPUT_OFFSET};
 export const WASM_TAPE_OFFSET = ${TAPE_OFFSET};
 export const WASM_NON_ASCII_MAP_OFFSET = ${NON_ASCII_MAP_OFFSET};
 export const WASM_CHUNK_SIZE = ${CHUNK_SIZE};
-export const WASM_POW10_OFFSET = ${POW10_OFFSET};
+`,
+    },
+    {
+      path: "parallel/wasm-packer-bytes.ts",
+      name: "createWASMPackerBytes",
+      bytes: buildPackerModule(),
+      constants: `export const WASM_POW10_OFFSET = ${POW10_OFFSET};
+export const WASM_PACK_PAGES = ${MAX_PAGES};
 export const WASM_PACK_MAX_COLS = ${PACK_MAX_COLS};
+export const WASM_PACK_STRING_PADDING = ${PACK_STRING_PADDING};
 export const WASM_COL_MAP_OFFSET = ${COL_MAP_OFFSET};
 export const WASM_COL_MODE_OFFSET = ${COL_MODE_OFFSET};
 export const WASM_COL_DATA_PTR_OFFSET = ${COL_DATA_PTR_OFFSET};
 export const WASM_COL_OFFS_PTR_OFFSET = ${COL_OFFS_PTR_OFFSET};
 export const WASM_COL_STR_END_OFFSET = ${COL_STR_END_OFFSET};
-export const WASM_COL_STR_POS_OFFSET = ${COL_STR_POS_OFFSET};
 export const WASM_COL_STR_BASE_OFFSET = ${COL_STR_BASE_OFFSET};
 export const WASM_SCRATCH_OFFSET = ${SCRATCH_OFFSET};
-export const WASM_SIMD_BYTES = new Uint8Array([${hexArray}]);
+`,
+    },
+    {
+      path: "wasm-encode-bytes.ts",
+      name: "createWASMEncodeBytes",
+      bytes: buildEncodeModule(),
+      constants: "",
+    },
+  ];
+
+  for (const kernel of kernels) {
+    if (!WebAssembly.validate(kernel.bytes)) {
+      throw new Error(`Invalid WebAssembly for ${kernel.path}`);
+    }
+  }
+  for (const { path: file, name, bytes, constants } of kernels) {
+    const content = `// Auto-generated by scripts/gen-wasm.ts (${bytes.length} bytes). Do not edit manually.
+${constants}
+export function ${name}() {
+  return new Uint8Array([${bytes.join(",")}]);
+}
 `;
-  fs.writeFileSync(outPath, content, "utf8");
-  console.log(`Wrote ${outPath} (${bytes.length} bytes, valid=${valid})`);
+    fs.writeFileSync(path.join(import.meta.dir, "..", "src", file), content, "utf8");
+    console.log(`Generated src/${file} (${bytes.length} bytes)`);
+  }
 }
