@@ -188,11 +188,10 @@
 <line x1="68" y1="784" x2="452" y2="784" stroke="#CBD5E1" stroke-width="1" />
 <text x="260.0" y="815" text-anchor="middle" font-size="10" fill="#64748B">Speed (MB/s · faster →)</text>
 <text x="33" y="702.0" text-anchor="middle" transform="rotate(-90 33 702.0)" font-size="10" fill="#64748B">Peak RSS Δ (MB) · leaner →</text>
-<line x1="401.3" y1="766.4" x2="386.3" y2="748.9" stroke="#93C5FD" stroke-width="0.9" />
 <circle cx="322.2" cy="671.2" r="3.8" fill="#9CA3AF" stroke="#FFFFFF" stroke-width="1" />
 <circle cx="401.3" cy="766.4" r="9.5" fill="#2563EB" opacity="0.14" />
 <polygon points="401.3,760.6 407.1,766.4 401.3,772.2 395.5,766.4" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.2" />
-<text x="383.3" y="752.4" text-anchor="end" font-size="10.5" font-weight="650" fill="#1D4ED8">supacsv/parallel</text>
+<text x="401.3" y="752.4" text-anchor="middle" font-size="10.5" font-weight="650" fill="#1D4ED8">supacsv</text>
 <text x="334.2" y="674.7" text-anchor="start" font-size="9.8" font-weight="450" fill="#6B7280">nodejs-polars</text>
 <text x="540" y="598" font-size="13" font-weight="650" fill="#0F172A">customers-1M.csv (columnar)</text>
 <text x="540" y="612" font-size="10.5" fill="#64748B">165 MB · 1M rows · parallel columnar</text>
@@ -215,10 +214,9 @@
 <line x1="540" y1="784" x2="924" y2="784" stroke="#CBD5E1" stroke-width="1" />
 <text x="732.0" y="815" text-anchor="middle" font-size="10" fill="#64748B">Speed (MB/s · faster →)</text>
 <text x="505" y="702.0" text-anchor="middle" transform="rotate(-90 505 702.0)" font-size="10" fill="#64748B">Peak RSS Δ (MB) · leaner →</text>
-<line x1="889.1" y1="766.4" x2="874.1" y2="748.9" stroke="#93C5FD" stroke-width="0.9" />
 <circle cx="766.1" cy="704.0" r="3.8" fill="#9CA3AF" stroke="#FFFFFF" stroke-width="1" />
 <circle cx="889.1" cy="766.4" r="9.5" fill="#2563EB" opacity="0.14" />
 <polygon points="889.1,760.6 894.9,766.4 889.1,772.2 883.3,766.4" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.2" />
-<text x="871.1" y="752.4" text-anchor="end" font-size="10.5" font-weight="650" fill="#1D4ED8">supacsv/parallel</text>
+<text x="889.1" y="752.4" text-anchor="middle" font-size="10.5" font-weight="650" fill="#1D4ED8">supacsv</text>
 <text x="778.1" y="707.5" text-anchor="start" font-size="9.8" font-weight="450" fill="#6B7280">nodejs-polars</text>
 </svg>

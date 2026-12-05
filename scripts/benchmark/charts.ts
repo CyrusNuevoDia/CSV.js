@@ -860,7 +860,7 @@ function generateFromRuntimeCsv(rt: "bun" | "node", rtTitle: string): void {
       const isOurs = label === "supacsv" || label === "supacsv/parallel";
       pts.push({
         key: label,
-        label,
+        label: isOurs ? "supacsv" : label,
         speed: Number(r.mb_per_sec),
         rss: Number(r.peak_rss_delta_mb),
         kind: isOurs ? "csvjs" : "other",
